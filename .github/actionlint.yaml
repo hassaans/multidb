@@ -1,0 +1,6 @@
+# Custom labels of TeamMesh's self-hosted runners (managed by TeamMesh.app).
+self-hosted-runner:
+  labels:
+    - teammesh
+    - teammesh-linux
+    - teammesh-macos
