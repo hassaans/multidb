@@ -1,9 +1,12 @@
 name: CI
 
+# Runs on TeamMesh self-hosted Linux runners (managed by TeamMesh.app, with
+# Docker-in-Docker supporting the postgres:16 service container).
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,12 +17,29 @@ concurrency:
 
 jobs:
   go:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, teammesh-linux]
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      MULTIDB_TEST_DSN: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
+          # Self-hosted Linux runner already persists GOMODCACHE and GOCACHE on local Docker volumes.
+          cache: false
       - name: go mod tidy is clean
         run: |
           go mod tidy
@@ -27,6 +47,14 @@ jobs:
       - uses: golangci/golangci-lint-action@v8
         with:
           version: v2.15.0
+          skip-cache: true
       - run: go build ./...
-      # Tests start an embedded Postgres (downloaded once per run) unless MULTIDB_TEST_DSN is set.
       - run: go test -race -count=1 ./...
+      - name: Check workflows
+        run: |
+          if ! command -v actionlint >/dev/null 2>&1; then
+            mkdir -p "$RUNNER_TEMP/bin"
+            bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.7/scripts/download-actionlint.bash) 1.7.7 "$RUNNER_TEMP/bin"
+            export PATH="$RUNNER_TEMP/bin:$PATH"
+          fi
+          actionlint
