@@ -1,7 +1,7 @@
 name: CI
 
 # Runs on TeamMesh self-hosted Linux runners (managed by TeamMesh.app, with
-# Docker-in-Docker supporting the postgres:16 service container).
+# Docker-in-Docker supporting the postgres service containers).
 on:
   push:
     branches: [main]
@@ -16,24 +16,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Lint, build and the race suite on the embedded Postgres that `make test` uses.
   go:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, teammesh-linux]
     timeout-minutes: 20
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      MULTIDB_TEST_DSN: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
@@ -50,7 +37,8 @@ jobs:
           version: v2.15.0
           skip-cache: true
       - run: go build ./...
-      - run: go test -race -count=1 ./...
+      - name: Race suite on embedded Postgres
+        run: .github/scripts/test-embedded.sh
       - name: Check workflows
         run: |
           if ! command -v actionlint >/dev/null 2>&1; then
@@ -59,3 +47,35 @@ jobs:
             export PATH="$RUNNER_TEMP/bin:$PATH"
           fi
           actionlint
+
+  # The whole race suite, supabase_test.go included, on every supported Postgres.
+  postgres:
+    name: postgres ${{ matrix.postgres }}
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, teammesh-linux]
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [14, 15, 16, 17]
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432 # any free host port: matrix jobs may share one Docker daemon
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: go test -race -count=1 ./...
+        env:
+          MULTIDB_TEST_DSN: postgres://postgres:postgres@localhost:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
