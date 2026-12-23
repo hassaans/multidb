@@ -150,7 +150,7 @@ func TestValidationErrors(t *testing.T) {
 		{"unknown top-level operator", QuerySpec{Collection: c, Filter: Filter{"$nor": []any{}}}, ErrUnknownOperator},
 		{"limit too large", QuerySpec{Collection: c, Limit: 999999}, ErrLimitExceeded},
 		{"too many sort fields", QuerySpec{Collection: c, Sort: []Sort{{Field: "status"}, {Field: "amount"}, {Field: "paid"}, {Field: "tags"}}}, ErrBadSpec},
-		{"mixed sort directions", QuerySpec{Collection: c, Sort: []Sort{{Field: "status"}, {Field: "amount", Dir: "desc"}}}, ErrBadSpec},
+		{"bad sort direction", QuerySpec{Collection: c, Sort: []Sort{{Field: "status"}, {Field: "amount", Dir: "down"}}}, ErrBadSpec},
 		{"bad cursor", QuerySpec{Collection: c, Cursor: "!!not base64!!"}, ErrBadSpec},
 		{"expand non-relation", QuerySpec{Collection: c, Expand: []string{"amount"}}, ErrTypeMismatch},
 		{"sum of text", QuerySpec{Collection: c, Aggregate: map[string]Aggregate{"x": {Sum: "status"}}}, ErrTypeMismatch},

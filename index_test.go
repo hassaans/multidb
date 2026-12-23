@@ -1,0 +1,546 @@
+package multidb
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
+	"github.com/hassaans/multidb/internal/pgtest"
+)
+
+// physical lists the expression indexes that exist in Postgres, and whether each is valid.
+func physical(t *testing.T, s *Store) map[string]bool {
+	t.Helper()
+	rows, err := s.admin.Query(context.Background(), `
+		SELECT c.relname, i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+		  JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname LIKE 'mdx\_%'`, s.schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var name string
+		var valid bool
+		if err := rows.Scan(&name, &valid); err != nil {
+			t.Fatal(err)
+		}
+		out[name] = valid
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func wantPhysical(t *testing.T, s *Store, n int, when string) {
+	t.Helper()
+	got := physical(t, s)
+	if len(got) != n {
+		t.Fatalf("%s: want %d physical indexes, got %v", when, n, got)
+	}
+	for name, valid := range got {
+		if !valid {
+			t.Fatalf("%s: index %s is invalid", when, name)
+		}
+	}
+}
+
+// wantIndexScan repeats fn until Postgres reports a scan of the only expression index.
+// Statistics are flushed at most once a second, hence the loop.
+func wantIndexScan(t *testing.T, s *Store, what string, fn func()) {
+	t.Helper()
+	scans := func() (n int64) {
+		if err := s.admin.QueryRow(context.Background(), `
+			SELECT coalesce(sum(idx_scan), 0) FROM pg_stat_all_indexes
+			 WHERE schemaname = $1 AND indexrelname LIKE 'mdx\_%'`, s.schema).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	// Let scans from earlier work reach the counters first.
+	before := scans()
+	for i := 0; i < 12; i++ {
+		time.Sleep(100 * time.Millisecond)
+		if n := scans(); n != before {
+			before, i = n, 0
+		}
+	}
+	for deadline := time.Now().Add(6 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		fn()
+		if scans() > before {
+			return
+		}
+	}
+	t.Errorf("%s: the index was never scanned", what)
+}
+
+func mustIndex(t *testing.T, tn *Tenant, collection uuid.UUID, field string) {
+	t.Helper()
+	ix, err := tn.CreateIndex(context.Background(), collection, field)
+	if err != nil {
+		t.Fatalf("index %s: %v", field, err)
+	}
+	if !ix.Ready || ix.Field != field || ix.CollectionID != collection {
+		t.Fatalf("index %s: %+v", field, ix)
+	}
+}
+
+func TestIndexLifecycle(t *testing.T) {
+	s := testStore(t)
+	tn := s.Tenant("t1")
+	sd := seed(t, tn)
+	ctx := context.Background()
+	for _, f := range []FieldSpec{{Name: "due", Type: TypeDate}, {Name: "at", Type: TypeDatetime}, {Name: "many", Type: TypeRelationMany}} {
+		if _, err := tn.AddField(ctx, sd.Orders, f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	indexable := []string{"amount", "at", "customer", "due", "paid", "status"}
+	for _, name := range indexable {
+		mustIndex(t, tn, sd.Orders, name)
+		mustIndex(t, tn, sd.Orders, name) // idempotent
+	}
+	wantPhysical(t, s, len(indexable), "after creating")
+	list, err := tn.ListIndexes(ctx, sd.Orders)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, ix := range list {
+		names = append(names, ix.Field)
+	}
+	if !reflect.DeepEqual(names, indexable) {
+		t.Fatalf("list: %v", names)
+	}
+
+	other := s.Tenant("t2")
+	for _, tc := range []struct {
+		what string
+		err  func() error
+		want error
+	}{
+		{"json", func() error { _, err := tn.CreateIndex(ctx, sd.Orders, "tags"); return err }, ErrTypeMismatch},
+		{"relation_many", func() error { _, err := tn.CreateIndex(ctx, sd.Orders, "many"); return err }, ErrTypeMismatch},
+		{"unknown field", func() error { _, err := tn.CreateIndex(ctx, sd.Orders, "nope"); return err }, ErrUnknownField},
+		{"SQL in the field name", func() error {
+			_, err := tn.CreateIndex(ctx, sd.Orders, "x'); DROP TABLE records; --")
+			return err
+		}, ErrUnknownField},
+		{"unknown collection", func() error { _, err := tn.CreateIndex(ctx, uuid.New(), "status"); return err }, ErrNotFound},
+		{"other tenant creates", func() error { _, err := other.CreateIndex(ctx, sd.Orders, "status"); return err }, ErrNotFound},
+		{"other tenant drops", func() error { return other.DropIndex(ctx, sd.Orders, "status") }, ErrNotFound},
+		{"other tenant lists", func() error { _, err := other.ListIndexes(ctx, sd.Orders); return err }, ErrNotFound},
+		{"drop unknown field", func() error { return tn.DropIndex(ctx, sd.Orders, "nope") }, ErrUnknownField},
+		{"drop without an index", func() error { return tn.DropIndex(ctx, sd.Orders, "tags") }, ErrNotFound},
+		{"no tenant", func() error { _, err := s.Tenant("").CreateIndex(ctx, sd.Orders, "status"); return err }, ErrForbidden},
+	} {
+		if err := tc.err(); !errors.Is(err, tc.want) {
+			t.Errorf("%s: want %v, got %v", tc.what, tc.want, err)
+		}
+	}
+	wantPhysical(t, s, len(indexable), "after refused calls")
+
+	for _, name := range indexable {
+		if err := tn.DropIndex(ctx, sd.Orders, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantPhysical(t, s, 0, "after dropping")
+	if list, err := tn.ListIndexes(ctx, sd.Orders); err != nil || len(list) != 0 {
+		t.Fatalf("list after dropping: %v %v", list, err)
+	}
+}
+
+// bulk loads a collection big enough for the planner to prefer an index.
+func bulk(t *testing.T, s *Store, tn *Tenant) uuid.UUID {
+	t.Helper()
+	ctx := context.Background()
+	db, err := tn.CreateDatabase(ctx, "bulk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	col, err := tn.CreateCollection(ctx, db.ID, "events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []FieldSpec{
+		{Name: "email", Type: TypeText}, {Name: "amount", Type: TypeNumber}, {Name: "paid", Type: TypeBoolean},
+		{Name: "due", Type: TypeDate}, {Name: "at", Type: TypeDatetime},
+	} {
+		if _, err := tn.AddField(ctx, col.ID, f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.admin.Exec(ctx, fmt.Sprintf(`
+		INSERT INTO %s (collection_id, tenant_id, data)
+		SELECT $1, $2, jsonb_strip_nulls(jsonb_build_object(
+		         'email', 'user' || g || '@example.com', 'amount', CASE WHEN g %% 10 > 0 THEN g END, 'paid', g %% 4000 = 0,
+		         'due', to_char(date '2020-01-01' + g / 10, 'YYYY-MM-DD'),
+		         'at', to_char(timestamp '2020-01-01' + g * interval '1 hour', 'YYYY-MM-DD"T"HH24:MI:SS') || CASE WHEN g %% 2 = 0 THEN 'Z' ELSE '' END))
+		  FROM generate_series(1, 12000) g`, s.fn("records")), col.ID, tn.ID()); err != nil {
+		t.Fatal(err)
+	}
+	return col.ID
+}
+
+// Row Level Security keeps Postgres from using these indexes for a tenant's filter
+// directly, so this pins that both filters and sorts really reach them, and that an
+// index never changes an answer.
+func TestIndexSpeedsQueriesWithoutChangingThem(t *testing.T) {
+	s := testStore(t)
+	tn := s.Tenant("t1")
+	col := bulk(t, s, tn)
+	bulk(t, s, s.Tenant("t2")) // a neighbour with the same shape
+	ctx := context.Background()
+
+	run := func(spec QuerySpec) []string {
+		t.Helper()
+		spec.Collection = col.String()
+		res, err := tn.Query(ctx, spec)
+		if err != nil {
+			t.Fatalf("%+v: %v", spec, err)
+		}
+		out := make([]string, len(res.Rows))
+		for i, r := range res.Rows {
+			out[i] = string(r)
+		}
+		return out
+	}
+	type probe struct {
+		name string
+		spec QuerySpec
+		rows int
+		scan bool // must use the index
+	}
+	fields := map[string][]probe{
+		"email": {
+			{"eq", QuerySpec{Filter: Eq("email", "user77@example.com")}, 1, true},
+			{"$in", QuerySpec{Filter: Op("email", "$in", []string{"user1@example.com", "user2@example.com", "nobody"})}, 2, true},
+			{"inside $and with another field", QuerySpec{Filter: And(Eq("email", "user4000@example.com"), Eq("paid", true))}, 1, true},
+			{"$or keeps the unindexed branch", QuerySpec{Filter: Or(Eq("email", "user77@example.com"), Eq("amount", 78))}, 2, false},
+			{"$not", QuerySpec{Filter: And(Filter{"$not": Eq("email", "user77@example.com")}, Op("amount", "$lte", 79), Op("amount", "$gt", 75))}, 3, false},
+		},
+		"amount": {
+			{"range", QuerySpec{Filter: Op("amount", "$gte", 11990)}, 10 - 1, true},
+			{"bounded", QuerySpec{Filter: Filter{"amount": map[string]any{"$gt": 100, "$lt": 105}}}, 4, true},
+			{"more matches than the lookup cap", QuerySpec{Filter: Op("amount", "$gte", 1), Sort: []Sort{{Field: "email"}}, Limit: 1000}, 1000, false},
+			{"null", QuerySpec{Filter: Eq("amount", nil), Limit: 1000}, 1000, false},
+			{"top n descending", QuerySpec{Sort: []Sort{{Field: "amount", Dir: "desc"}}, Limit: 3}, 3, true},
+			{"top n ascending", QuerySpec{Sort: []Sort{{Field: "amount"}}, Limit: 3}, 3, true},
+			{"aggregate", QuerySpec{Filter: Op("amount", "$lt", 10), Aggregate: map[string]Aggregate{"n": {Count: "*"}, "s": {Sum: "amount"}}}, 1, true},
+		},
+		"paid": {{"eq", QuerySpec{Filter: Eq("paid", true)}, 3, true}},
+		"due": {
+			{"eq", QuerySpec{Filter: Eq("due", "2020-01-05")}, 10, true},
+			{"range", QuerySpec{Filter: Op("due", "$lt", "2020-01-03")}, 19, true},
+		},
+		"at": {
+			{"eq", QuerySpec{Filter: Eq("at", "2020-01-01T03:00:00+02:00")}, 1, true},
+			{"eq without an offset", QuerySpec{Filter: Eq("at", "2020-01-01 04:00:00")}, 1, true},
+			{"range", QuerySpec{Filter: Op("at", "$lt", "2020-01-02T00:00:00Z")}, 23, true},
+		},
+	}
+	for field, probes := range fields {
+		t.Run(field, func(t *testing.T) {
+			before := make([][]string, len(probes))
+			for i, p := range probes {
+				if before[i] = run(p.spec); len(before[i]) != p.rows {
+					t.Fatalf("%s: want %d rows, got %d", p.name, p.rows, len(before[i]))
+				}
+			}
+			mustIndex(t, tn, col, field)
+			for i, p := range probes {
+				if after := run(p.spec); !reflect.DeepEqual(before[i], after) {
+					t.Errorf("%s: the index changed the answer: %d rows, then %d", p.name, len(before[i]), len(after))
+				}
+				if p.scan {
+					wantIndexScan(t, s, p.name, func() { run(p.spec) })
+				}
+			}
+			if err := tn.DropIndex(ctx, col, field); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// A date or datetime means the same instant whatever the session's TimeZone and DateStyle.
+// The index stores that instant, so anything else would make answers depend on the reader.
+func TestDatesIgnoreSessionSettings(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	far, err := Open(ctx, pgtest.AppDSN(t)+"&timezone=Asia/Karachi&datestyle=SQL,DMY", WithSchema(s.schema), WithAdminDSN(pgtest.AdminDSN(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(far.Close)
+	tn := s.Tenant("t1")
+	col := bulk(t, s, tn)
+	for _, indexed := range []bool{false, true} {
+		if indexed {
+			mustIndex(t, tn, col, "at")
+			mustIndex(t, tn, col, "due")
+		}
+		for _, f := range []Filter{
+			Op("at", "$lt", "2020-01-02T00:00:00Z"), Op("at", "$lt", "2020-01-02"), Eq("due", "2020-01-05"), Eq("due", "01/05/2020"),
+		} {
+			spec := QuerySpec{Collection: col.String(), Filter: f, Limit: 100}
+			if a, b := count(t, tn, spec), count(t, far.Tenant("t1"), spec); a != b || a == 0 {
+				t.Errorf("indexed=%v %v: %d rows in the default session, %d in the other", indexed, f, a, b)
+			}
+		}
+	}
+	// Words that mean a different day tomorrow are not dates.
+	for _, doc := range []string{`{"due":"today"}`, `{"due":"Tomorrow"}`, `{"at":"now"}`, `{"at":"yesterday 10:00"}`, `{"due":"13/13/2020"}`} {
+		if _, err := tn.Insert(ctx, col, []json.RawMessage{raw(doc)}); !errors.Is(err, ErrTypeMismatch) {
+			t.Errorf("%s: want ErrTypeMismatch, got %v", doc, err)
+		}
+	}
+	if _, err := tn.Insert(ctx, col, []json.RawMessage{raw(`{"due":"infinity","at":"2024-05-01 10:00 America/New_York"}`)}); err != nil {
+		t.Errorf("other Postgres spellings still work: %v", err)
+	}
+}
+
+func TestIndexFollowsSchemaChanges(t *testing.T) {
+	s := testStore(t)
+	tn := s.Tenant("t1")
+	sd := seed(t, tn)
+	ctx := context.Background()
+	update := func(name string, to FieldSpec) error {
+		return tn.UpdateField(ctx, fieldByName(t, tn, sd.Orders, name).ID, to)
+	}
+
+	mustIndex(t, tn, sd.Orders, "status")
+	if err := update("status", FieldSpec{Name: "status", Type: TypeText, Position: 9}); err != nil {
+		t.Fatal(err)
+	}
+	wantPhysical(t, s, 1, "after moving a field")
+	// A change that fails for its own reasons leaves the index alone.
+	if err := update("status", FieldSpec{Name: "amount", Type: TypeText}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("rename onto another field: %v", err)
+	}
+	if err := update("status", FieldSpec{Name: "status", Type: "blob"}); !errors.Is(err, ErrBadSpec) {
+		t.Fatalf("retype to nonsense: %v", err)
+	}
+	wantPhysical(t, s, 1, "after failed changes")
+
+	if err := update("status", FieldSpec{Name: "state", Type: TypeText}); err != nil {
+		t.Fatal(err)
+	}
+	wantPhysical(t, s, 0, "after a rename")
+	if n := count(t, tn, QuerySpec{Collection: sd.Orders.String(), Filter: Eq("state", "open")}); n != 2 {
+		t.Fatalf("records did not follow the rename: %d", n)
+	}
+
+	mustIndex(t, tn, sd.Orders, "amount")
+	if err := update("amount", FieldSpec{Name: "amount", Type: TypeText}); err != nil {
+		t.Fatal(err)
+	}
+	wantPhysical(t, s, 0, "after a retype")
+	if _, err := tn.Insert(ctx, sd.Orders, []json.RawMessage{raw(`{"amount":"twelve"}`)}); err != nil {
+		t.Fatalf("a leftover numeric index would refuse this: %v", err)
+	}
+
+	mustIndex(t, tn, sd.Orders, "paid")
+	if err := tn.DeleteField(ctx, fieldByName(t, tn, sd.Orders, "paid").ID); err != nil {
+		t.Fatal(err)
+	}
+	wantPhysical(t, s, 0, "after deleting the field")
+
+	mustIndex(t, tn, sd.Orders, "state")
+	mustIndex(t, tn, sd.Customers, "name")
+	mustIndex(t, tn, sd.Customers, "country")
+	if err := tn.DeleteCollection(ctx, sd.Orders); err != nil {
+		t.Fatal(err)
+	}
+	wantPhysical(t, s, 2, "after deleting a collection")
+	if err := tn.DeleteDatabase(ctx, sd.Database); err != nil {
+		t.Fatal(err)
+	}
+	wantPhysical(t, s, 0, "after deleting the database")
+}
+
+func TestIndexBuildFailureLeavesNothing(t *testing.T) {
+	s := testStore(t)
+	tn := s.Tenant("t1")
+	sd := seed(t, tn)
+	ctx := context.Background()
+	var noise strings.Builder
+	for noise.Len() < 12_000 {
+		noise.WriteString(uuid.NewString())
+	}
+	long := raw(fmt.Sprintf(`{"status":%q}`, noise.String()))
+
+	mustIndex(t, tn, sd.Orders, "status")
+	if _, err := tn.Insert(ctx, sd.Orders, []json.RawMessage{long}); !errors.Is(err, ErrLimitExceeded) {
+		t.Errorf("value too long for the index: want ErrLimitExceeded, got %v", err)
+	}
+	if err := tn.DropIndex(ctx, sd.Orders, "status"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tn.Insert(ctx, sd.Orders, []json.RawMessage{long}); err != nil {
+		t.Fatalf("without the index: %v", err)
+	}
+	if _, err := tn.CreateIndex(ctx, sd.Orders, "status"); !errors.Is(err, ErrLimitExceeded) {
+		t.Errorf("index over a value that is too long: want ErrLimitExceeded, got %v", err)
+	}
+
+	// Retyping keeps old values, which may not fit the new type.
+	if err := tn.UpdateField(ctx, fieldByName(t, tn, sd.Orders, "status").ID, FieldSpec{Name: "status", Type: TypeNumber}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tn.CreateIndex(ctx, sd.Orders, "status"); !errors.Is(err, ErrTypeMismatch) {
+		t.Errorf("index over values of another type: want ErrTypeMismatch, got %v", err)
+	}
+	// v0.1 accepted "today"; an index would freeze it at the day it was built.
+	if _, err := tn.AddField(ctx, sd.Orders, FieldSpec{Name: "due", Type: TypeDate}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.admin.Exec(ctx, fmt.Sprintf(`UPDATE %s SET data = data || '{"due":"today"}' WHERE id = $1`, s.fn("records")), sd.Order[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tn.CreateIndex(ctx, sd.Orders, "due"); !errors.Is(err, ErrTypeMismatch) {
+		t.Errorf("index over a relative date: want ErrTypeMismatch, got %v", err)
+	}
+	wantPhysical(t, s, 0, "after failed builds")
+	if list, err := tn.ListIndexes(ctx, sd.Orders); err != nil || len(list) != 0 {
+		t.Errorf("failed builds stay listed: %v %v", list, err)
+	}
+}
+
+func TestIndexConcurrentCreateAndWrites(t *testing.T) {
+	s := testStore(t, WithMaxConns(8))
+	tn := s.Tenant("t1")
+	sd := seed(t, tn)
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if ix, err := tn.CreateIndex(ctx, sd.Orders, "amount"); err != nil || !ix.Ready {
+				t.Errorf("create: %+v %v", ix, err)
+			}
+		}()
+		go func(i int) {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				if _, err := tn.Insert(ctx, sd.Orders, []json.RawMessage{raw(fmt.Sprintf(`{"amount":%d}`, i*10+j))}); err != nil {
+					t.Errorf("insert: %v", err)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	wantPhysical(t, s, 1, "after racing creates")
+}
+
+func TestIndexLimitPerTenant(t *testing.T) {
+	s := testStore(t, WithMaxIndexes(2))
+	ctx := context.Background()
+	sd := seed(t, s.Tenant("t1"))
+	mustIndex(t, s.Tenant("t1"), sd.Orders, "status")
+	mustIndex(t, s.Tenant("t1"), sd.Customers, "name")
+	if _, err := s.Tenant("t1").CreateIndex(ctx, sd.Orders, "amount"); !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("third index: want ErrLimitExceeded, got %v", err)
+	}
+	mustIndex(t, s.Tenant("t1"), sd.Orders, "status") // one it already has
+	other := seed(t, s.Tenant("t2"))
+	mustIndex(t, s.Tenant("t2"), other.Orders, "status")
+}
+
+// Callers that bypass the Go API can delete a field without dropping its index.
+func TestPruneIndexes(t *testing.T) {
+	s := testStore(t)
+	tn := s.Tenant("t1")
+	sd := seed(t, tn)
+	ctx := context.Background()
+	mustIndex(t, tn, sd.Orders, "status")
+	mustIndex(t, tn, sd.Orders, "amount")
+	if _, err := s.admin.Exec(ctx, fmt.Sprintf(`CREATE INDEX mdx_mine ON %s (id)`, s.fn("records"))); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.PruneIndexes(ctx); err != nil || n != 0 {
+		t.Fatalf("nothing to prune: %d %v", n, err)
+	}
+	if _, err := s.admin.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE name = 'status'`, s.fn("fields"))); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.PruneIndexes(ctx); err != nil || n != 1 {
+		t.Fatalf("one orphan: %d %v", n, err)
+	}
+	if got := physical(t, s); len(got) != 2 {
+		t.Fatalf("want the live index and the host's own, got %v", got)
+	}
+}
+
+// The registry and the lookup helper are reachable by the query role. Neither may let a
+// tenant past its own rows, or aim the admin connection at anything.
+func TestIndexInternalsAreTenantSafe(t *testing.T) {
+	s := testStore(t)
+	sd := seed(t, s.Tenant("t1"))
+	mustIndex(t, s.Tenant("t1"), sd.Orders, "status")
+	ctx := context.Background()
+	lookup := fmt.Sprintf(`SELECT %s($1, '{"status":"open"}'::jsonb)::text[]`, s.fn("_index_candidates"))
+
+	as := func(tenant string, fn func(pgx.Tx) error) error {
+		conn, err := pgx.Connect(ctx, pgtest.AppDSN(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close(ctx)
+		tx, err := conn.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		if _, err := tx.Exec(ctx, `SELECT set_config('app.tenant_id', $1, true)`, tenant); err != nil {
+			t.Fatal(err)
+		}
+		return fn(tx)
+	}
+	for tenant, want := range map[string]int{"t1": 2, "t2": 0, "": 0} {
+		var ids []string
+		if err := as(tenant, func(tx pgx.Tx) error { return tx.QueryRow(ctx, lookup, sd.Orders).Scan(&ids) }); err != nil || len(ids) != want {
+			t.Errorf("lookup as %q: want %d ids, got %v %v", tenant, want, ids, err)
+		}
+	}
+	for what, q := range map[string]string{
+		"insert": fmt.Sprintf(`INSERT INTO %s SELECT * FROM %s`, s.fn("field_indexes"), s.fn("field_indexes")),
+		"update": fmt.Sprintf(`UPDATE %s SET ready = false`, s.fn("field_indexes")),
+		"delete": fmt.Sprintf(`DELETE FROM %s`, s.fn("field_indexes")),
+	} {
+		if err := as("t1", func(tx pgx.Tx) error { _, err := tx.Exec(ctx, q); return wrap(err) }); !errors.Is(err, ErrForbidden) {
+			t.Errorf("%s on the registry: want ErrForbidden, got %v", what, err)
+		}
+	}
+	// Changing an indexed field behind the Go API would strand an index of the wrong type.
+	err := as("t1", func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, fmt.Sprintf(`UPDATE %s SET type = 'number' WHERE name = 'status'`, s.fn("fields")))
+		return wrap(err)
+	})
+	if !errors.Is(err, ErrBadSpec) {
+		t.Errorf("direct retype of an indexed field: want ErrBadSpec, got %v", err)
+	}
+
+	// Without an admin connection there is nobody to build the index.
+	plain, err := Open(ctx, pgtest.AppDSN(t), WithSchema(s.schema))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plain.Close()
+	if _, err := plain.Tenant("t1").CreateIndex(ctx, sd.Orders, "amount"); !errors.Is(err, ErrForbidden) {
+		t.Errorf("no admin DSN: want ErrForbidden, got %v", err)
+	}
+	wantPhysical(t, s, 1, "at the end")
+}

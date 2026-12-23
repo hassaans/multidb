@@ -26,7 +26,7 @@ func TestOpenRejectsBadSchemaName(t *testing.T) {
 func TestEnsureIsIdempotentAndConcurrent(t *testing.T) {
 	ctx := context.Background()
 	s := testStore(t)
-	if v, err := s.Version(ctx); err != nil || v != 2 {
+	if v, err := s.Version(ctx); err != nil || v != latestVersion(t) {
 		t.Fatalf("version after Ensure: %d %v", v, err)
 	}
 	if err := s.Ensure(ctx); err != nil {
@@ -62,11 +62,11 @@ func TestEnsureIsIdempotentAndConcurrent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if v, err := st.Version(ctx); err != nil || v != 2 {
+	if v, err := st.Version(ctx); err != nil || v != latestVersion(t) {
 		t.Fatalf("version: %d %v", v, err)
 	}
 	var rows int
-	if err := st.admin.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s._schema`, st.ident(schema))).Scan(&rows); err != nil || rows != 2 {
+	if err := st.admin.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s._schema`, st.ident(schema))).Scan(&rows); err != nil || rows != latestVersion(t) {
 		t.Fatalf("_schema rows: %d %v", rows, err)
 	}
 }

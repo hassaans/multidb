@@ -112,6 +112,51 @@ func TestSupabaseAuthenticatedRole(t *testing.T) {
 		t.Fatalf("Go side should see the row inserted over rpc: %d", n)
 	}
 
+	// RPC callers have no Store to accumulate for them: usage is recorded as they go. The
+	// Go side's own five writes and one read are still in memory.
+	if u := stored(t, s, sd.Database); u.Reads != 1 || u.RowsOut != 3 || u.Writes != 1 {
+		t.Fatalf("usage recorded by rpc: %+v", u)
+	}
+
+	// The v0.2 checks live in SQL, so they hold here too.
+	insert := fmt.Sprintf(`SELECT %s($1, $2::jsonb)`, s.fn("insert_records"))
+	if _, err := rpc(userID, insert, sd.Orders, fmt.Sprintf(`[{"customer":%q}]`, sd.Order[0])); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("relation to the wrong collection over rpc: want ErrNotFound, got %v", err)
+	}
+	setQuota(t, s, userID, sd.Database, `{"max_records":6}`)
+	if _, err := rpc(userID, insert, sd.Orders, `[{"status":"over"}]`); !errors.Is(err, ErrQuota) {
+		t.Fatalf("quota over rpc: want ErrQuota, got %v", err)
+	}
+	out, err = rpc(userID, fmt.Sprintf(`SELECT %s($1)`, s.fn("database_stats")), sd.Database)
+	var st DatabaseStats
+	if err != nil || json.Unmarshal(out, &st) != nil || st != stats(t, s.Tenant(userID), sd.Database) || st.Records != 6 {
+		t.Fatalf("database_stats over rpc: %s %v", out, err)
+	}
+	mustIndex(t, s.Tenant(userID), sd.Orders, "status")
+	out, err = rpc(userID, fmt.Sprintf(`SELECT %s($1::jsonb)`, s.fn("query")), fmt.Sprintf(`{"v":1,"collection":%q,"filter":{"status":"open"}}`, sd.Orders))
+	if err != nil || json.Unmarshal(out, &res) != nil || len(res.Rows) != 2 {
+		t.Fatalf("indexed query over rpc: %s %v", out, err)
+	}
+
+	// PostgREST exposes the tables, so by default a user can edit their own settings.
+	// docs/supabase.md gives the grants that keep quotas in the host's hands; the
+	// functions must keep working under them.
+	raise := fmt.Sprintf(`UPDATE %s SET settings = $2::jsonb WHERE id = $1 RETURNING settings`, s.fn("databases"))
+	if _, err := rpc(userID, raise, sd.Database, `{"max_records":0}`); !errors.Is(err, ErrBadSpec) {
+		t.Fatalf("invalid settings through the table: want ErrBadSpec, got %v", err)
+	}
+	if _, err := s.admin.Exec(ctx, fmt.Sprintf(`
+		REVOKE INSERT, UPDATE ON %[1]s FROM authenticated;
+		GRANT INSERT (tenant_id, name), UPDATE (name) ON %[1]s TO authenticated`, s.fn("databases"))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rpc(userID, raise, sd.Database, `{"max_records":999}`); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("raising a locked quota: want ErrForbidden, got %v", err)
+	}
+	if _, err := rpc(userID, insert, sd.Orders, `[{"status":"over"}]`); !errors.Is(err, ErrQuota) {
+		t.Fatalf("quota under column grants: want ErrQuota, got %v", err)
+	}
+
 	// Another user: the collection does not exist as far as RLS is concerned.
 	if _, err := rpc(uuid.NewString(), fmt.Sprintf(`SELECT %s($1::jsonb)`, s.fn("query")), spec); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("other user: want ErrNotFound, got %v", err)
