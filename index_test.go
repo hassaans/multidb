@@ -349,7 +349,10 @@ func TestIndexFollowsSchemaChanges(t *testing.T) {
 	if err := update("status", FieldSpec{Name: "state", Type: TypeText}); err != nil {
 		t.Fatal(err)
 	}
-	wantPhysical(t, s, 0, "after a rename")
+	wantPhysical(t, s, 1, "after a rename")
+	if list, err := tn.ListIndexes(ctx, sd.Orders); err != nil || len(list) != 1 || list[0].Field != "state" || !list[0].Ready {
+		t.Fatalf("the index did not follow the rename: %+v %v", list, err)
+	}
 	if n := count(t, tn, QuerySpec{Collection: sd.Orders.String(), Filter: Eq("state", "open")}); n != 2 {
 		t.Fatalf("records did not follow the rename: %d", n)
 	}
@@ -358,7 +361,7 @@ func TestIndexFollowsSchemaChanges(t *testing.T) {
 	if err := update("amount", FieldSpec{Name: "amount", Type: TypeText}); err != nil {
 		t.Fatal(err)
 	}
-	wantPhysical(t, s, 0, "after a retype")
+	wantPhysical(t, s, 2, "after a retype to another type that can be indexed")
 	if _, err := tn.Insert(ctx, sd.Orders, []json.RawMessage{raw(`{"amount":"twelve"}`)}); err != nil {
 		t.Fatalf("a leftover numeric index would refuse this: %v", err)
 	}
@@ -367,9 +370,22 @@ func TestIndexFollowsSchemaChanges(t *testing.T) {
 	if err := tn.DeleteField(ctx, fieldByName(t, tn, sd.Orders, "paid").ID); err != nil {
 		t.Fatal(err)
 	}
-	wantPhysical(t, s, 0, "after deleting the field")
+	wantPhysical(t, s, 2, "after deleting the field")
 
-	mustIndex(t, tn, sd.Orders, "state")
+	// Text that is not a number cannot be indexed as one. The retype stands, without an index.
+	if err := update("amount", FieldSpec{Name: "amount", Type: TypeNumber}); err != nil {
+		t.Fatal(err)
+	}
+	wantPhysical(t, s, 1, "after a retype the values do not fit")
+	if err := update("customer", FieldSpec{Name: "customer", Type: TypeRelation}); err != nil {
+		t.Fatal(err)
+	}
+	mustIndex(t, tn, sd.Orders, "customer")
+	if err := update("customer", FieldSpec{Name: "customer", Type: TypeJSON}); err != nil {
+		t.Fatal(err)
+	}
+	wantPhysical(t, s, 1, "after a retype to json")
+
 	mustIndex(t, tn, sd.Customers, "name")
 	mustIndex(t, tn, sd.Customers, "country")
 	if err := tn.DeleteCollection(ctx, sd.Orders); err != nil {
@@ -471,7 +487,85 @@ func TestIndexLimitPerTenant(t *testing.T) {
 	mustIndex(t, s.Tenant("t2"), other.Orders, "status")
 }
 
-// Callers that bypass the Go API can delete a field without dropping its index.
+func TestIndexLimitPerStore(t *testing.T) {
+	s := testStore(t, WithMaxTotalIndexes(2))
+	ctx := context.Background()
+	a, b := seed(t, s.Tenant("t1")), seed(t, s.Tenant("t2"))
+	mustIndex(t, s.Tenant("t1"), a.Orders, "status")
+	mustIndex(t, s.Tenant("t2"), b.Orders, "status")
+	_, err := s.Tenant("t2").CreateIndex(ctx, b.Orders, "amount")
+	if e := detail(t, err, ErrLimitExceeded, "indexes"); e.Max != 2 || e.Used != 2 {
+		t.Errorf("limits: %+v", e)
+	}
+	// Racing tenants cannot overshoot together.
+	if err := s.Tenant("t2").DropIndex(ctx, b.Orders, "status"); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for tenant, sd := range map[string]seeded{"t1": a, "t2": b} {
+		for _, field := range []string{"amount", "paid"} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if _, err := s.Tenant(tenant).CreateIndex(ctx, sd.Orders, field); err != nil && !errors.Is(err, ErrLimitExceeded) {
+					t.Error(err)
+				}
+			}()
+		}
+	}
+	wg.Wait()
+	wantPhysical(t, s, 2, "after racing for the last slot")
+}
+
+// A rename that fails half way, after the index had to go, puts the index back.
+func TestIndexSurvivesRefusedRename(t *testing.T) {
+	s := testStore(t)
+	tn := s.Tenant("t1")
+	sd := seed(t, tn)
+	mustIndex(t, tn, sd.Orders, "status")
+	setQuota(t, s, "t1", sd.Database, `{"max_bytes":1}`)
+	err := tn.UpdateField(context.Background(), fieldByName(t, tn, sd.Orders, "status").ID, FieldSpec{Name: "a_much_longer_name", Type: TypeText})
+	if !errors.Is(err, ErrQuota) {
+		t.Fatalf("growing rename: %v", err)
+	}
+	wantPhysical(t, s, 1, "after the refused rename")
+	if list, err := tn.ListIndexes(context.Background(), sd.Orders); err != nil || len(list) != 1 || list[0].Field != "status" || !list[0].Ready {
+		t.Errorf("registry: %+v %v", list, err)
+	}
+}
+
+// Deleting an indexed field straight from the table would leave an index that refuses the
+// values of a later field with the same name.
+func TestIndexedFieldCannotBeDeletedDirectly(t *testing.T) {
+	s := testStore(t)
+	tn := s.Tenant("t1")
+	sd := seed(t, tn)
+	ctx := context.Background()
+	mustIndex(t, tn, sd.Orders, "amount")
+	del := func() error {
+		return asTenant(t, "t1", func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE collection_id = $1 AND name = 'amount'`, s.fn("fields")), sd.Orders)
+			return wrap(err)
+		})
+	}
+	if err := del(); !errors.Is(err, ErrBadSpec) {
+		t.Fatalf("indexed field: want ErrBadSpec, got %v", err)
+	}
+	if err := tn.DropIndex(ctx, sd.Orders, "amount"); err != nil {
+		t.Fatal(err)
+	}
+	if err := del(); err != nil {
+		t.Fatalf("without the index: %v", err)
+	}
+	if _, err := tn.AddField(ctx, sd.Orders, FieldSpec{Name: "amount", Type: TypeText}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tn.Insert(ctx, sd.Orders, []json.RawMessage{raw(`{"amount":"twelve"}`)}); err != nil {
+		t.Errorf("a new field of another type: %v", err)
+	}
+}
+
+// Callers that bypass the Go API can delete a collection without dropping its indexes.
 func TestPruneIndexes(t *testing.T) {
 	s := testStore(t)
 	tn := s.Tenant("t1")
@@ -485,14 +579,39 @@ func TestPruneIndexes(t *testing.T) {
 	if n, err := s.PruneIndexes(ctx); err != nil || n != 0 {
 		t.Fatalf("nothing to prune: %d %v", n, err)
 	}
-	if _, err := s.admin.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE name = 'status'`, s.fn("fields"))); err != nil {
-		t.Fatal(err)
+	mustIndex(t, tn, sd.Customers, "name")
+	if err := asTenant(t, "t1", func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE id = $1`, s.fn("collections")), sd.Orders)
+		return err
+	}); err != nil {
+		t.Fatalf("deleting a parent is allowed: %v", err)
 	}
-	if n, err := s.PruneIndexes(ctx); err != nil || n != 1 {
-		t.Fatalf("one orphan: %d %v", n, err)
+	if n, err := s.PruneIndexes(ctx); err != nil || n != 2 {
+		t.Fatalf("two orphans: %d %v", n, err)
 	}
 	if got := physical(t, s); len(got) != 2 {
 		t.Fatalf("want the live index and the host's own, got %v", got)
+	}
+
+	// A build whose process died leaves a row that is not ready, with or without an index.
+	mustIndex(t, tn, sd.Customers, "country")
+	if _, err := s.admin.Exec(ctx, fmt.Sprintf(`UPDATE %s SET ready = false WHERE field_name = 'country'`, s.fn("field_indexes"))); err != nil {
+		t.Fatal(err)
+	}
+	busy := indexedField{collection: sd.Customers, name: "country", typ: TypeText}.indexName()
+	if err := s.lockIndex(ctx, busy, true, func(*pgx.Conn) error {
+		if n, err := s.PruneIndexes(ctx); err != nil || n != 0 {
+			t.Errorf("a build in progress is not stale: %d %v", n, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.PruneIndexes(ctx); err != nil || n != 1 {
+		t.Fatalf("one stale build: %d %v", n, err)
+	}
+	if list, err := tn.ListIndexes(ctx, sd.Customers); err != nil || len(list) != 1 || list[0].Field != "name" {
+		t.Fatalf("registry after pruning: %+v %v", list, err)
 	}
 }
 
@@ -557,8 +676,8 @@ func TestIndexInternalsAreTenantSafe(t *testing.T) {
 	wantPhysical(t, s, 1, "at the end")
 }
 
-// A build that is cut off (deadline, crash) must not wedge the field: the index is not
-// used, and asking again completes it.
+// A build that is cut off must not wedge the field or leave half an index that every write
+// has to maintain: the index is not used and removed as soon as that is possible.
 func TestIndexInterruptedBuild(t *testing.T) {
 	s := testStore(t)
 	tn := s.Tenant("t1")
@@ -579,15 +698,94 @@ func TestIndexInterruptedBuild(t *testing.T) {
 	if ix, err := tn.CreateIndex(short, sd.Orders, "amount"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("want the deadline, got %+v %v", ix, err)
 	}
-	if list, err := tn.ListIndexes(ctx, sd.Orders); err != nil || len(list) != 1 || list[0].Ready {
-		t.Fatalf("want one index that is not ready: %+v %v", list, err)
-	}
 	if n := count(t, tn, QuerySpec{Collection: sd.Orders.String(), Filter: Eq("amount", 120)}); n != 1 {
 		t.Fatalf("query next to an unfinished index: %d", n)
 	}
 	if err := blocker.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		list, err := tn.ListIndexes(ctx, sd.Orders)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(list) == 0 && len(physical(t, s)) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the interrupted build was not cleaned up: %+v %v", list, physical(t, s))
+		}
+	}
 	mustIndex(t, tn, sd.Orders, "amount")
 	wantPhysical(t, s, 1, "after the second attempt")
+}
+
+// Close must not wait for an index build, which can take as long as the oldest transaction.
+func TestCloseInterruptsIndexBuild(t *testing.T) {
+	admin := testStore(t)
+	sd := seed(t, admin.Tenant("t1"))
+	ctx := context.Background()
+	s, err := Open(ctx, pgtest.AppDSN(t), WithSchema(admin.schema), WithAdminDSN(pgtest.AdminDSN(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocker, err := admin.admin.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Rollback(ctx)
+	if _, err := blocker.Exec(ctx, fmt.Sprintf(`UPDATE %s SET updated_at = now()`, admin.fn("records"))); err != nil {
+		t.Fatal(err)
+	}
+	built := make(chan error, 1)
+	go func() {
+		_, err := s.Tenant("t1").CreateIndex(ctx, sd.Orders, "amount")
+		built <- err
+	}()
+	for len(physical(t, admin)) == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	closed := make(chan struct{})
+	go func() { s.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(9 * time.Second):
+		t.Fatal("Close hangs on the build")
+	}
+	if err := <-built; !errors.Is(err, errClosed) {
+		t.Errorf("the build: want errClosed, got %v", err)
+	}
+	if _, err := s.Tenant("t1").CreateIndex(ctx, sd.Orders, "amount"); !errors.Is(err, errClosed) {
+		t.Errorf("after Close: want errClosed, got %v", err)
+	}
+}
+
+// Abbreviations such as IST name different offsets in different server configurations.
+func TestTimeZoneAbbreviationsArePinned(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	tn := s.Tenant("t1")
+	db, err := tn.CreateDatabase(ctx, "d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	col, err := tn.CreateCollection(ctx, db.ID, "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tn.AddField(ctx, col.ID, FieldSpec{Name: "at", Type: TypeDatetime}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tn.Insert(ctx, col.ID, []json.RawMessage{raw(`{"at":"2024-01-01 10:00 IST"}`), raw(`{"at":"2024-01-01T08:00:00Z"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	india, err := Open(ctx, pgtest.AppDSN(t)+"&timezone_abbreviations=India", WithSchema(s.schema))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer india.Close()
+	spec := QuerySpec{Collection: col.ID.String(), Filter: Eq("at", "2024-01-01T08:00:00Z")}
+	if a, b := count(t, tn, spec), count(t, india.Tenant("t1"), spec); a != 2 || b != 2 {
+		t.Errorf("%d rows in the default session, %d where IST is Indian time; want 2 and 2", a, b)
+	}
 }

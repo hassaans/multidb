@@ -4,9 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 func TestDatabaseAndCollectionLifecycle(t *testing.T) {
@@ -244,4 +248,96 @@ func getDoc(t *testing.T, tn *Tenant, collection, id uuid.UUID) map[string]any {
 		t.Fatal(err)
 	}
 	return decode(t, doc)
+}
+
+// A write validated against the old fields must not land after the field change.
+func TestWritesDoNotOutliveFieldChanges(t *testing.T) {
+	s := testStore(t, WithMaxConns(8))
+	tn := s.Tenant("t1")
+	sd := seed(t, tn)
+	ctx := context.Background()
+	undeclared := func() (n int) {
+		t.Helper()
+		if err := s.admin.QueryRow(ctx, fmt.Sprintf(`
+			SELECT count(*) FROM %s r WHERE EXISTS (SELECT 1 FROM jsonb_object_keys(r.data) k
+			  WHERE NOT EXISTS (SELECT 1 FROM %s f WHERE f.collection_id = r.collection_id AND f.name = k))`,
+			s.fn("records"), s.fn("fields"))).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	for _, change := range []struct {
+		what string
+		do   func() error
+	}{
+		{"rename", func() error {
+			return tn.UpdateField(ctx, fieldByName(t, tn, sd.Orders, "status").ID, FieldSpec{Name: "state", Type: TypeText})
+		}},
+		{"delete", func() error { return tn.DeleteField(ctx, fieldByName(t, tn, sd.Orders, "amount").ID) }},
+	} {
+		done := make(chan error, 1)
+		if err := asTenant(t, "t1", func(tx pgx.Tx) error {
+			doc := map[string]string{"rename": `[{"status":"late"}]`, "delete": `[{"amount":7}]`}[change.what]
+			if _, err := tx.Exec(ctx, fmt.Sprintf(`SELECT %s($1, $2::jsonb)`, s.fn("insert_records")), sd.Orders, doc); err != nil {
+				return err
+			}
+			go func() { done <- change.do() }()
+			select {
+			case err := <-done:
+				t.Errorf("%s did not wait for the open write (%v)", change.what, err)
+				done <- err
+			case <-time.After(300 * time.Millisecond):
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("%s: %v", change.what, err)
+		}
+		if n := undeclared(); n != 0 {
+			t.Errorf("%s left %d records with an undeclared key", change.what, n)
+		}
+	}
+
+	// And with everything racing.
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				for _, name := range []string{"paid", "settled"} {
+					_, err := tn.Insert(ctx, sd.Orders, []json.RawMessage{raw(fmt.Sprintf(`{%q:true}`, name))})
+					if err == nil {
+						err = tn.Update(ctx, sd.Orders, sd.Order[w%3], raw(fmt.Sprintf(`{%q:false}`, name)))
+					}
+					if err != nil && !errors.Is(err, ErrUnknownField) {
+						t.Errorf("write: %v", err)
+					}
+				}
+			}
+		}()
+	}
+	paid := fieldByName(t, tn, sd.Orders, "paid").ID
+	for i := 0; i < 20; i++ {
+		if err := tn.UpdateField(ctx, paid, FieldSpec{Name: []string{"settled", "paid"}[i%2], Type: TypeBoolean}); err != nil {
+			t.Errorf("rename %d: %v", i, err)
+		}
+	}
+	if err := tn.DeleteField(ctx, paid); err != nil {
+		t.Error(err)
+	}
+	close(stop)
+	wg.Wait()
+	if n := undeclared(); n != 0 {
+		t.Errorf("%d records with an undeclared key", n)
+	}
 }

@@ -102,6 +102,9 @@ func TestUpgradeFromV01(t *testing.T) {
 			if u := stored(t, s, sd.Database); u.Writes != 5 {
 				t.Fatalf("usage changed by the upgrade: %+v", u)
 			}
+			if got, want := stats(t, tn, sd.Database), recount(t, s, sd.Database); got != want || got.Records != 5 {
+				t.Fatalf("totals of the records v0.1 wrote: %+v, want %+v", got, want)
+			}
 			rest, err := tn.Query(ctx, QuerySpec{Collection: sd.Orders.String(), Sort: []Sort{{Field: "amount"}}, Cursor: *page.Cursor})
 			if err != nil || len(rest.Rows) != 2 {
 				t.Fatalf("cursor issued before the upgrade: %d rows, %v", len(rest.Rows), err)
@@ -136,7 +139,7 @@ func catalog(t *testing.T, s *Store) map[string]string {
 		SELECT 'function ' || p.oid::regprocedure, pg_get_functiondef(p.oid) || coalesce(p.proacl::text, '')
 		  FROM pg_proc p WHERE p.pronamespace = $1::text::regnamespace
 		UNION ALL
-		SELECT 'column ' || a.attrelid::regclass || '.' || a.attname, format_type(a.atttypid, a.atttypmod) || a.attnotnull
+		SELECT 'column ' || a.attrelid::regclass || '.' || a.attname, format_type(a.atttypid, a.atttypmod) || a.attnotnull || coalesce(a.attacl::text, '')
 		  FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relnamespace = $1::text::regnamespace AND c.relkind = 'r' AND a.attnum > 0
 		UNION ALL
 		SELECT 'table ' || c.oid::regclass, c.relrowsecurity || coalesce(c.relacl::text, '') FROM pg_class c WHERE c.relnamespace = $1::text::regnamespace AND c.relkind = 'r'

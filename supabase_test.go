@@ -138,23 +138,48 @@ func TestSupabaseAuthenticatedRole(t *testing.T) {
 		t.Fatalf("indexed query over rpc: %s %v", out, err)
 	}
 
-	// PostgREST exposes the tables, so by default a user can edit their own settings.
-	// docs/supabase.md gives the grants that keep quotas in the host's hands; the
-	// functions must keep working under them.
-	raise := fmt.Sprintf(`UPDATE %s SET settings = $2::jsonb WHERE id = $1 RETURNING settings`, s.fn("databases"))
-	if _, err := rpc(userID, raise, sd.Database, `{"max_records":0}`); !errors.Is(err, ErrBadSpec) {
-		t.Fatalf("invalid settings through the table: want ErrBadSpec, got %v", err)
-	}
-	if _, err := s.admin.Exec(ctx, fmt.Sprintf(`
-		REVOKE INSERT, UPDATE ON %[1]s FROM authenticated;
-		GRANT INSERT (tenant_id, name), UPDATE (name) ON %[1]s TO authenticated`, s.fn("databases"))); err != nil {
+	// PostgREST exposes the tables. A user can create and rename databases, but the quotas
+	// in settings are the host's, also after the full script has been applied again.
+	databases := s.fn("databases")
+	script, err := SQL(s.schema)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rpc(userID, raise, sd.Database, `{"max_records":999}`); !errors.Is(err, ErrForbidden) {
-		t.Fatalf("raising a locked quota: want ErrForbidden, got %v", err)
+	for _, when := range []string{"installed", "script applied again"} {
+		if _, err := rpc(userID, fmt.Sprintf(`UPDATE %s SET settings = $2::jsonb WHERE id = $1 RETURNING settings`, databases), sd.Database, `{"max_records":999}`); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("%s: raising the quota: want ErrForbidden, got %v", when, err)
+		}
+		if _, err := rpc(userID, fmt.Sprintf(`INSERT INTO %s (tenant_id, name, settings) VALUES ($1, 'free', '{}') RETURNING settings`, databases), userID); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("%s: choosing settings at creation: want ErrForbidden, got %v", when, err)
+		}
+		if _, err := rpc(userID, fmt.Sprintf(`INSERT INTO %s (tenant_id, name) VALUES ($1, $2) RETURNING to_jsonb(name)`, databases), userID, when); err != nil {
+			t.Fatalf("%s: creating a database: %v", when, err)
+		}
+		if _, err := rpc(userID, fmt.Sprintf(`UPDATE %s SET name = $2 WHERE id = $1 RETURNING to_jsonb(name)`, databases), sd.Database, "shop, "+when); err != nil {
+			t.Fatalf("%s: renaming a database: %v", when, err)
+		}
+		if _, err := rpc(userID, insert, sd.Orders, `[{"status":"over"}]`); !errors.Is(err, ErrQuota) {
+			t.Fatalf("%s: quota: want ErrQuota, got %v", when, err)
+		}
+		if _, err := rpc(userID, fmt.Sprintf(`SELECT to_jsonb(%s())`, s.fn("snapshot_usage"))); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("%s: snapshot_usage: want ErrForbidden, got %v", when, err)
+		}
+		if _, err := s.admin.Exec(ctx, script); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, err := rpc(userID, insert, sd.Orders, `[{"status":"over"}]`); !errors.Is(err, ErrQuota) {
-		t.Fatalf("quota under column grants: want ErrQuota, got %v", err)
+	// A host that granted less than the default keeps working, and keeps it.
+	if _, err := s.admin.Exec(ctx, fmt.Sprintf(`REVOKE INSERT, UPDATE ON %s, %s FROM authenticated`, databases, s.fn("collections"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Ensure(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rpc(userID, fmt.Sprintf(`INSERT INTO %s (tenant_id, name) VALUES ($1, 'x') RETURNING to_jsonb(name)`, databases), userID); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("revoked INSERT: want ErrForbidden, got %v", err)
+	}
+	if _, err := rpc(userID, fmt.Sprintf(`SELECT to_jsonb(%s($1, $2, '{"status":"x"}')::text)`, s.fn("update_record")), sd.Orders, ids[0]); err != nil {
+		t.Fatalf("writing without UPDATE on the parents: %v", err)
 	}
 
 	// Another user: the collection does not exist as far as RLS is concerned.

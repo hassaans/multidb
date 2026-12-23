@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand"
 	"testing"
 
 	"github.com/google/uuid"
@@ -179,5 +180,91 @@ func TestExpandStaysInTargetCollection(t *testing.T) {
 	}
 	if err := tn.Update(ctx, sd.Orders, sd.Order[0], raw(`{"status":"fine"}`)); err != nil {
 		t.Errorf("write that does not touch the relation: %v", err)
+	}
+}
+
+func TestRelationManyRejectsNullElements(t *testing.T) {
+	s := testStore(t)
+	tn := s.Tenant("t1")
+	sd := seed(t, tn)
+	ctx := context.Background()
+	if _, err := tn.AddField(ctx, sd.Orders, FieldSpec{Name: "many", Type: TypeRelationMany}); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []string{`[null]`, fmt.Sprintf(`[%q,null]`, sd.Customer[0]), `[5]`, `[["x"]]`} {
+		if _, err := tn.Insert(ctx, sd.Orders, []json.RawMessage{raw(`{"many":` + v + `}`)}); !errors.Is(err, ErrTypeMismatch) {
+			t.Errorf("insert %s: want ErrTypeMismatch, got %v", v, err)
+		}
+		if err := tn.Update(ctx, sd.Orders, sd.Order[0], raw(`{"many":`+v+`}`)); !errors.Is(err, ErrTypeMismatch) {
+			t.Errorf("update %s: want ErrTypeMismatch, got %v", v, err)
+		}
+	}
+	// v0.1 let them in. Reading such a record still works.
+	if _, err := s.admin.Exec(ctx, fmt.Sprintf(`UPDATE %s SET data = data || $2::jsonb WHERE id = $1`, s.fn("records")),
+		sd.Order[0], fmt.Sprintf(`{"many":[null,"junk",%q]}`, sd.Customer[1])); err != nil {
+		t.Fatal(err)
+	}
+	res, err := tn.Query(ctx, QuerySpec{Collection: sd.Orders.String(), Filter: Eq("amount", 120), Expand: []string{"many"}})
+	if err != nil || len(res.Rows) != 1 {
+		t.Fatalf("expanding old junk: %v", err)
+	}
+	if many := decode(t, res.Rows[0])["many"].([]any); len(many) != 1 || many[0].(map[string]any)["name"] != "Bob" {
+		t.Errorf("expanded: %v", many)
+	}
+}
+
+func TestExpandKeepsTheStoredOrder(t *testing.T) {
+	s := testStore(t)
+	tn := s.Tenant("t1")
+	ctx := context.Background()
+	hub, targets := fanout(t, tn, 0, 40, 1)
+	rand.Shuffle(len(targets), func(i, j int) { targets[i], targets[j] = targets[j], targets[i] })
+	list, _ := json.Marshal(append(targets, targets[0])) // a repeated id is expanded once, as in v0.1
+	if _, err := tn.Insert(ctx, hub, []json.RawMessage{raw(`{"many":` + string(list) + `}`)}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := tn.Query(ctx, QuerySpec{Collection: hub.String(), Expand: []string{"many"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	many := decode(t, res.Rows[0])["many"].([]any)
+	if len(many) != len(targets) {
+		t.Fatalf("%d targets", len(many))
+	}
+	for i, m := range many {
+		if m.(map[string]any)["id"] != targets[i].String() {
+			t.Fatalf("position %d is out of order", i)
+		}
+	}
+}
+
+// A rename that says nothing about options must not switch the target check off.
+func TestUpdateFieldKeepsOptions(t *testing.T) {
+	s := testStore(t)
+	tn := s.Tenant("t1")
+	sd := seed(t, tn)
+	ctx := context.Background()
+	f := fieldByName(t, tn, sd.Orders, "customer")
+	if err := tn.UpdateField(ctx, f.ID, FieldSpec{Name: "client", Type: TypeRelation}); err != nil {
+		t.Fatal(err)
+	}
+	if got := fieldByName(t, tn, sd.Orders, "client"); string(got.Options) != string(f.Options) {
+		t.Fatalf("options %s became %s", f.Options, got.Options)
+	}
+	if _, err := tn.Insert(ctx, sd.Orders, []json.RawMessage{raw(fmt.Sprintf(`{"client":%q}`, sd.Order[0]))}); !errors.Is(err, ErrNotFound) {
+		t.Errorf("target no longer enforced: %v", err)
+	}
+	// The target may be gone by now; that is no reason to refuse a rename.
+	if err := tn.DeleteCollection(ctx, sd.Customers); err != nil {
+		t.Fatal(err)
+	}
+	if err := tn.UpdateField(ctx, f.ID, FieldSpec{Name: "buyer", Type: TypeRelation}); err != nil {
+		t.Errorf("rename with a dangling target: %v", err)
+	}
+	if err := tn.UpdateField(ctx, f.ID, FieldSpec{Name: "buyer", Type: TypeRelation, Options: raw(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if got := fieldByName(t, tn, sd.Orders, "buyer"); string(got.Options) != `{}` {
+		t.Errorf("explicit options replace the old ones: %s", got.Options)
 	}
 }

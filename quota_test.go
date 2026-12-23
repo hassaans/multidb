@@ -142,7 +142,7 @@ func fieldByName(t *testing.T, tn *Tenant, collection uuid.UUID, name string) Fi
 }
 
 // Quotas, live stats and the nightly snapshot must agree on what a byte is, including for
-// documents large enough to be compressed or moved out of line.
+// documents large enough to be compressed or moved out of line: the length of their JSON.
 func TestDatabaseStatsMatchSnapshot(t *testing.T) {
 	s := testStore(t)
 	tn := s.Tenant("t1")
@@ -166,8 +166,8 @@ func TestDatabaseStatsMatchSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := stats(t, tn, sd.Database)
-	if st.Records != 7 || st.Records != u.Records || st.Bytes != u.Bytes {
-		t.Fatalf("live stats %+v, snapshot %+v", st, u)
+	if st.Records != 7 || st.Records != u.Records || st.Bytes != u.Bytes || st != recount(t, s, sd.Database) {
+		t.Fatalf("live stats %+v, snapshot %+v, recount %+v", st, u, recount(t, s, sd.Database))
 	}
 	// Exactly the stored size fits; one byte less does not.
 	probe := []json.RawMessage{raw(`{"status":"` + strings.Repeat("compressible ", 4000) + `"}`)}
@@ -271,6 +271,7 @@ func TestDatabaseSettingsValidation(t *testing.T) {
 				``, `null`, `[]`, `"x"`, `5`, `{`, `{} {}`,
 				`{"max_records":0}`, `{"max_records":-1}`, `{"max_records":1.5}`, `{"max_records":"10"}`,
 				`{"max_records":null}`, `{"max_records":true}`, `{"max_records":9223372036854775808}`,
+				`{"max_record_bytes":0}`, `{"max_record_bytes":"64"}`, `{"max_record_bytes":2.5}`,
 				`{"max_bytes":0}`, `{"max_bytes":-5}`, `{"max_bytes":{}}`, `{"max_records":5,"max_bytes":0}`,
 			} {
 				if err := set(sd.Database, raw(bad)); !errors.Is(err, ErrBadSpec) {
@@ -310,7 +311,7 @@ func TestDatabaseSettingsValidation(t *testing.T) {
 }
 
 // PostgREST and direct SQL callers can write the records table without the functions.
-// The quota holds there too, and is refused outright where it could not be exact.
+// The quota holds there too.
 func TestQuotaOnDirectTableWrites(t *testing.T) {
 	s := testStore(t)
 	tn := s.Tenant("t1")
@@ -354,14 +355,13 @@ func TestQuotaOnDirectTableWrites(t *testing.T) {
 	if err := exec(pgx.ReadCommitted, move, spill.ID, sd.Orders); !errors.Is(err, ErrQuota) {
 		t.Errorf("moving 3 records into a database limited to 1: want ErrQuota, got %v", err)
 	}
-	// An older snapshot cannot see what a concurrent writer committed, so it cannot be exact.
-	setQuota(t, s, "t1", sd.Database, `{"max_records": 100}`)
-	if err := exec(pgx.RepeatableRead, insert, sd.Orders); err == nil || !strings.Contains(err.Error(), "READ COMMITTED") {
-		t.Errorf("repeatable read write to a limited database should be refused, got %v", err)
-	}
-	setQuota(t, s, "t1", sd.Database, `{}`)
+	// The totals are one row that writers update, so the limit holds at every isolation level.
+	setQuota(t, s, "t1", sd.Database, `{"max_records": 6}`)
 	if err := exec(pgx.RepeatableRead, insert, sd.Orders); err != nil {
-		t.Errorf("repeatable read without a quota is unaffected: %v", err)
+		t.Errorf("repeatable read below the limit: %v", err)
+	}
+	if err := exec(pgx.RepeatableRead, insert, sd.Orders); !errors.Is(err, ErrQuota) {
+		t.Errorf("repeatable read at the limit: want ErrQuota, got %v", err)
 	}
 }
 
@@ -413,4 +413,246 @@ func TestQuotaFieldChangesDoNotDeadlockWriters(t *testing.T) {
 	}
 	close(stop)
 	wg.Wait()
+}
+
+// recount is the definition the running totals have to agree with.
+func recount(t *testing.T, s *Store, db uuid.UUID) DatabaseStats {
+	t.Helper()
+	var st DatabaseStats
+	if err := s.admin.QueryRow(context.Background(), fmt.Sprintf(`
+		SELECT count(*), coalesce(sum(octet_length(r.data::text)), 0)::bigint
+		  FROM %s r JOIN %s c ON c.id = r.collection_id WHERE c.database_id = $1`, s.fn("records"), s.fn("collections")), db).
+		Scan(&st.Records, &st.Bytes); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+// Repetitive text compresses a hundredfold. Counting what is left let 20 MB into 5 MiB.
+func TestQuotaCountsUncompressedBytes(t *testing.T) {
+	s := testStore(t)
+	tn := s.Tenant("t1")
+	sd := seed(t, tn)
+	ctx := context.Background()
+	setQuota(t, s, "t1", sd.Database, `{"max_bytes": 5242880}`)
+	big := raw(`{"status":"` + strings.Repeat("a", 6<<20) + `"}`)
+	err := tn.Update(ctx, sd.Orders, sd.Order[0], big)
+	if e := detail(t, err, ErrQuota, "bytes"); e.Max != 5<<20 || e.Used != recount(t, s, sd.Database).Bytes {
+		t.Errorf("update: %+v", e)
+	}
+	_, err = tn.Insert(ctx, sd.Orders, []json.RawMessage{big})
+	detail(t, err, ErrQuota, "bytes")
+}
+
+func TestMaxRecordBytes(t *testing.T) {
+	s := testStore(t)
+	tn := s.Tenant("t1")
+	sd := seed(t, tn)
+	ctx := context.Background()
+	const limit = 300
+	setQuota(t, s, "t1", sd.Database, `{"max_record_bytes": 300}`)
+	pad := func(n int) string { return strings.Repeat("a", n) }
+	// {"status": "…"} is 14 characters around the value.
+	ids, err := tn.Insert(ctx, sd.Orders, []json.RawMessage{raw(`{"status":"` + pad(limit-14) + `"}`)})
+	if err != nil {
+		t.Fatalf("exactly the limit: %v", err)
+	}
+	_, err = tn.Insert(ctx, sd.Orders, []json.RawMessage{raw(`{"status":"ok"}`), raw(`{"status":"` + pad(limit-13) + `"}`)})
+	if e := detail(t, err, ErrLimitExceeded, "record_bytes"); e.Max != limit || e.Used != limit+1 {
+		t.Errorf("one byte more: %+v", e)
+	}
+	// The record counts after the merge, however small the patch is.
+	if err := tn.Update(ctx, sd.Orders, ids[0], raw(`{"paid":true}`)); !errors.Is(err, ErrLimitExceeded) {
+		t.Errorf("small patch to a full record: want ErrLimitExceeded, got %v", err)
+	}
+	// Direct writes too.
+	err = asTenant(t, "t1", func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, fmt.Sprintf(`UPDATE %s SET data = jsonb_build_object('status', repeat('x', 1000)) WHERE id = $1`, s.fn("records")), ids[0])
+		return wrap(err)
+	})
+	detail(t, err, ErrLimitExceeded, "record_bytes")
+	err = asTenant(t, "t1", func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, fmt.Sprintf(`INSERT INTO %s (collection_id, tenant_id, data) VALUES ($1, 't1', jsonb_build_object('status', repeat('x', 1000)))`, s.fn("records")), sd.Orders)
+		return wrap(err)
+	})
+	detail(t, err, ErrLimitExceeded, "record_bytes")
+	// As with the quotas, a record above a lowered limit can still shrink.
+	setQuota(t, s, "t1", sd.Database, `{"max_record_bytes": 100}`)
+	if err := tn.Update(ctx, sd.Orders, ids[0], raw(`{"status":"`+pad(200)+`"}`)); err != nil {
+		t.Errorf("shrinking: %v", err)
+	}
+	if err := tn.Update(ctx, sd.Orders, ids[0], raw(`{"status":"`+pad(201)+`"}`)); !errors.Is(err, ErrLimitExceeded) {
+		t.Errorf("growing: want ErrLimitExceeded, got %v", err)
+	}
+}
+
+// The totals follow every way a record can come, change and go.
+func TestTotalsFollowEveryChange(t *testing.T) {
+	s := testStore(t)
+	tn := s.Tenant("t1")
+	sd := seed(t, tn)
+	ctx := context.Background()
+	other, err := tn.CreateDatabase(ctx, "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spill, err := tn.CreateCollection(ctx, other.ID, "spill")
+	if err != nil {
+		t.Fatal(err)
+	}
+	direct := func(sql string, args ...any) func() error {
+		return func() error {
+			return asTenant(t, "t1", func(tx pgx.Tx) error { _, err := tx.Exec(ctx, sql, args...); return err })
+		}
+	}
+	for _, step := range []struct {
+		what string
+		do   func() error
+	}{
+		{"seed", func() error { return nil }},
+		{"update", func() error {
+			return tn.Update(ctx, sd.Orders, sd.Order[0], raw(`{"status":"längër","amount":null}`))
+		}},
+		{"rename", func() error {
+			return tn.UpdateField(ctx, fieldByName(t, tn, sd.Orders, "status").ID, FieldSpec{Name: "a_longer_name", Type: TypeText})
+		}},
+		{"delete field", func() error { return tn.DeleteField(ctx, fieldByName(t, tn, sd.Orders, "tags").ID) }},
+		{"delete records", func() error { _, err := tn.Delete(ctx, sd.Orders, sd.Order[:1]); return err }},
+		{"direct insert", direct(fmt.Sprintf(`INSERT INTO %s (collection_id, tenant_id, data) SELECT $1, 't1', '{"paid":true}' FROM generate_series(1, 5)`, s.fn("records")), sd.Orders)},
+		{"direct move", direct(fmt.Sprintf(`UPDATE %s SET collection_id = $1 WHERE id = $2`, s.fn("records")), spill.ID, sd.Order[1])},
+		{"direct delete", direct(fmt.Sprintf(`DELETE FROM %s WHERE id = $1`, s.fn("records")), sd.Order[2])},
+		{"delete collection", func() error { return tn.DeleteCollection(ctx, sd.Orders) }},
+		{"truncate", func() error { _, err := s.admin.Exec(ctx, fmt.Sprintf(`TRUNCATE %s`, s.fn("records"))); return err }},
+	} {
+		if err := step.do(); err != nil {
+			t.Fatalf("%s: %v", step.what, err)
+		}
+		for _, db := range []uuid.UUID{sd.Database, other.ID} {
+			if got, want := stats(t, tn, db), recount(t, s, db); got != want {
+				t.Fatalf("after %s: totals %+v, recount %+v", step.what, got, want)
+			}
+		}
+	}
+	if err := tn.DeleteDatabase(ctx, sd.Database); err != nil {
+		t.Fatal(err)
+	}
+	// A tenant can read its totals and nothing more.
+	for _, q := range []string{`UPDATE %s SET records = 0`, `DELETE FROM %s`, `INSERT INTO %s SELECT * FROM %[1]s`} {
+		if err := direct(fmt.Sprintf(q, s.fn("_database_totals")))(); !errors.Is(wrap(err), ErrForbidden) {
+			t.Errorf("%s: want ErrForbidden, got %v", q, err)
+		}
+	}
+	// The functions behind it run as the owner, so nobody may hang them on a table of their own.
+	for _, fn := range []string{"_count_records", "_delete_collection_records"} {
+		err := asTenant(t, "t1", func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `CREATE TEMP TABLE bait (id uuid, collection_id uuid, data jsonb)`); err != nil {
+				t.Fatal(err)
+			}
+			_, err := tx.Exec(ctx, fmt.Sprintf(`CREATE TRIGGER x BEFORE DELETE ON bait FOR EACH ROW EXECUTE FUNCTION %s()`, s.fn(fn)))
+			return wrap(err)
+		})
+		if !errors.Is(err, ErrForbidden) {
+			t.Errorf("trigger with %s: want ErrForbidden, got %v", fn, err)
+		}
+	}
+	var seen int
+	if err := asTenant(t, "t2", func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s`, s.fn("_database_totals"))).Scan(&seen)
+	}); err != nil || seen != 0 {
+		t.Errorf("another tenant sees %d totals, %v", seen, err)
+	}
+}
+
+// Moving a collection would carry its records past the quota of the database it lands in.
+func TestCollectionsCannotMove(t *testing.T) {
+	s := testStore(t)
+	tn := s.Tenant("t1")
+	sd := seed(t, tn)
+	ctx := context.Background()
+	small, err := tn.CreateDatabase(ctx, "small")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for set, want := range map[string]error{
+		fmt.Sprintf(`database_id = '%s'`, small.ID): ErrBadSpec,
+		`tenant_id = 't2'`:                          ErrForbidden,
+		`id = gen_random_uuid()`:                    ErrBadSpec,
+	} {
+		err := asTenant(t, "t1", func(tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, fmt.Sprintf(`UPDATE %s SET %s WHERE id = $1`, s.fn("collections"), set), sd.Orders)
+			return wrap(err)
+		})
+		if !errors.Is(err, want) {
+			t.Errorf("%s: want %v, got %v", set, want, err)
+		}
+	}
+	if err := tn.RenameCollection(ctx, sd.Orders, "purchases"); err != nil {
+		t.Errorf("renaming still works: %v", err)
+	}
+}
+
+// The first call of a day inserts the usage_daily row, whose foreign key locks the database.
+// A writer holding that database must not then wait for the row.
+func TestQuotaFirstUseOfTheDayDoesNotDeadlock(t *testing.T) {
+	s := testStore(t, WithMaxConns(8), WithUsageFlushInterval(0))
+	tn := s.Tenant("t1")
+	sd := seed(t, tn)
+	ctx := context.Background()
+	setQuota(t, s, "t1", sd.Database, `{"max_records": 100000}`)
+	for round := 0; round < 25; round++ {
+		if _, err := s.admin.Exec(ctx, fmt.Sprintf(`DELETE FROM %s`, s.fn("usage_daily"))); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				var err error
+				if i%2 == 0 {
+					_, err = tn.Insert(ctx, sd.Orders, []json.RawMessage{raw(`{"amount":1}`)})
+				} else {
+					_, err = tn.Query(ctx, QuerySpec{Collection: sd.Customers.String()})
+				}
+				if err != nil {
+					t.Errorf("round %d: %v", round, err)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		if u := stored(t, s, sd.Database); u.Reads != 4 || u.Writes != 4 {
+			t.Fatalf("round %d: %+v", round, u)
+		}
+	}
+}
+
+func TestCreateDatabaseWithSettings(t *testing.T) {
+	s := testStore(t)
+	tn := s.Tenant("t1")
+	ctx := context.Background()
+	db, err := tn.CreateDatabaseWithSettings(ctx, "main", raw(`{"max_records":1,"max_bytes":5242880,"max_record_bytes":65536}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := decode(t, db.Settings); got["max_records"] != 1.0 || got["max_record_bytes"] != 65536.0 {
+		t.Errorf("settings: %s", db.Settings)
+	}
+	c, err := tn.CreateCollection(ctx, db.ID, "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tn.Insert(ctx, c.ID, []json.RawMessage{raw(`{}`), raw(`{}`)}); !errors.Is(err, ErrQuota) {
+		t.Errorf("the quota applies from the start: %v", err)
+	}
+	for _, bad := range []string{`{"max_records":0}`, `[]`, ``} {
+		if _, err := tn.CreateDatabaseWithSettings(ctx, "bad", raw(bad)); !errors.Is(err, ErrBadSpec) {
+			t.Errorf("%q: want ErrBadSpec, got %v", bad, err)
+		}
+	}
+	if dbs, err := tn.ListDatabases(ctx); err != nil || len(dbs) != 1 {
+		t.Errorf("refused settings must not leave a database: %v %v", dbs, err)
+	}
 }

@@ -267,3 +267,36 @@ func TestMalformedSort(t *testing.T) {
 		t.Errorf("null sort: %v", err)
 	}
 }
+
+// The example in the documentation has always sorted by created_at.
+func TestSortByMetadata(t *testing.T) {
+	s := testStore(t)
+	tn := s.Tenant("t1")
+	sd := seed(t, tn)
+	ctx := context.Background()
+	for i, id := range []int{1, 2, 0} { // created_at and updated_at disagree with each other and with the ids
+		if _, err := s.admin.Exec(ctx, fmt.Sprintf(`UPDATE %s SET created_at = timestamptz '2024-01-01 00:00:00.123456Z' + $2 * interval '1 day',
+			updated_at = timestamptz '2024-02-01Z' - $2 * interval '1 day' WHERE id = $1`, s.fn("records")), sd.Order[id], i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	amounts := func(sorts ...Sort) (out []any) {
+		for _, r := range pageAll(t, tn, QuerySpec{Collection: sd.Orders.String(), Sort: sorts, Limit: 1}) {
+			out = append(out, r["amount"])
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		sort []Sort
+		want string
+	}{
+		{[]Sort{{Field: "created_at"}}, "[80 300 120]"},
+		{[]Sort{{Field: "created_at", Dir: "desc"}}, "[120 300 80]"},
+		{[]Sort{{Field: "updated_at"}}, "[120 300 80]"},
+		{[]Sort{{Field: "status"}, {Field: "updated_at", Dir: "desc"}}, "[300 80 120]"},
+	} {
+		if got := fmt.Sprint(amounts(tc.sort...)); got != tc.want {
+			t.Errorf("%v: want %s, got %s", tc.sort, tc.want, got)
+		}
+	}
+}

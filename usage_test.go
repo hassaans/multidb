@@ -3,7 +3,9 @@ package multidb
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -210,5 +212,147 @@ func TestUsageFlushFailureKeepsCounts(t *testing.T) {
 	}
 	if u := stored(t, s, kept.Database); u.Writes != 5 {
 		t.Fatalf("counts lost by the failed flush: %+v", u)
+	}
+}
+
+func TestUsageDaily(t *testing.T) {
+	s := testStore(t, WithUsageFlushInterval(time.Hour))
+	tn := s.Tenant("t1")
+	sd := seed(t, tn)
+	ctx := context.Background()
+	if _, err := tn.Query(ctx, QuerySpec{Collection: sd.Orders.String()}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	y, m, d := now.UTC().Date()
+	today := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+	if _, err := s.admin.Exec(ctx, fmt.Sprintf(`INSERT INTO %s VALUES ($1, 't1', $2::date - 1, 1, 2, 3), ($1, 't1', $2::date - 9, 7, 7, 7)`, s.fn("usage_daily")),
+		sd.Database, today.Format(time.DateOnly)); err != nil {
+		t.Fatal(err)
+	}
+	want := []UsageDay{{Day: today.AddDate(0, 0, -1), Reads: 1, Writes: 2, RowsOut: 3}, {Day: today, Reads: 1, Writes: 5, RowsOut: 3}}
+	// The range is whole UTC days, whatever time and zone its ends are given in.
+	for _, zone := range []*time.Location{time.UTC, time.FixedZone("east", 14*3600), time.FixedZone("west", -12*3600)} {
+		got, err := s.UsageDaily(ctx, sd.Database.String(), now.AddDate(0, 0, -1).In(zone), now.In(zone))
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: want %+v, got %+v %v", zone, want, got, err)
+		}
+		if u, err := s.Usage(ctx, sd.Database.String(), now.In(zone), now.In(zone)); err != nil || u.Reads != 1 || u.Writes != 5 {
+			t.Errorf("%s: Usage for today alone: %+v %v", zone, u, err)
+		}
+	}
+	if got, err := s.UsageDaily(ctx, sd.Customers.String(), now, now); err != nil || len(got) != 0 {
+		t.Errorf("unknown database: %v %v", got, err)
+	}
+}
+
+// A day is a UTC day, not whatever the connection's time zone makes of it.
+func TestUsageDaysAreUTC(t *testing.T) {
+	admin := testStore(t)
+	sd := seed(t, admin.Tenant("t1"))
+	ctx := context.Background()
+	if err := admin.FlushUsage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// At any moment at least one of these two is on another date than UTC.
+	for _, zone := range []string{"Etc/GMT-14", "Etc/GMT%2B12"} {
+		for _, interval := range []time.Duration{0, time.Hour} {
+			s, err := Open(ctx, pgtest.AppDSN(t)+"&timezone="+zone, WithSchema(admin.schema), WithUsageFlushInterval(interval),
+				WithAdminDSN(pgtest.AdminDSN(t)+"&timezone="+zone))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Tenant("t1").Query(ctx, QuerySpec{Collection: sd.Orders.String()}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Snapshot(ctx); err != nil {
+				t.Fatal(err)
+			}
+			s.Close()
+		}
+	}
+	for _, table := range []string{"usage_daily", "usage_snapshot"} {
+		var wrong int
+		if err := admin.admin.QueryRow(ctx, fmt.Sprintf(`SELECT count(*) FROM %s WHERE day <> (now() AT TIME ZONE 'UTC')::date`, admin.fn(table))).Scan(&wrong); err != nil || wrong != 0 {
+			t.Errorf("%s: %d rows on another day, %v", table, wrong, err)
+		}
+	}
+}
+
+func TestUsageFlushErrorsAreReported(t *testing.T) {
+	admin := testStore(t)
+	sd := seed(t, admin.Tenant("t1"))
+	ctx := context.Background()
+	var mu sync.Mutex
+	var seen []error
+	reported := func() int { mu.Lock(); defer mu.Unlock(); return len(seen) }
+	s, err := Open(ctx, pgtest.AppDSN(t), WithSchema(admin.schema), WithUsageFlushInterval(10*time.Millisecond),
+		WithUsageFlushErrorHandler(func(err error) { mu.Lock(); defer mu.Unlock(); seen = append(seen, err) }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := admin.admin.Exec(ctx, fmt.Sprintf(`ALTER TABLE %s RENAME TO usage_away`, admin.fn("usage_daily"))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Tenant("t1").Query(ctx, QuerySpec{Collection: sd.Orders.String()}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(700 * time.Millisecond)
+	// Retries come after 1, 3, 12, 60 intervals and not on every one.
+	if n := reported(); n < 2 || n > 6 {
+		t.Errorf("%d attempts in 70 intervals", n)
+	}
+	before := reported()
+	s.Close()
+	if n := reported(); n != before+1 {
+		t.Errorf("the final flush was not reported: %d, then %d", before, n)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, err := range seen {
+		if err == nil || errors.Is(err, context.Canceled) {
+			t.Errorf("reported: %v", err)
+		}
+	}
+}
+
+// One tenant whose row is locked must not use up the time the others need at shutdown.
+func TestUsageFinalFlushIsNotHeldUpByOneTenant(t *testing.T) {
+	admin := testStore(t)
+	ctx := context.Background()
+	s, err := Open(ctx, pgtest.AppDSN(t), WithSchema(admin.schema), WithUsageFlushInterval(time.Hour), WithStatementTimeout(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixtures := make([]seeded, 6)
+	for i := range fixtures {
+		fixtures[i] = seed(t, s.Tenant(fmt.Sprintf("t%d", i)))
+	}
+	if err := s.FlushUsage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i, sd := range fixtures {
+		if _, err := s.Tenant(fmt.Sprintf("t%d", i)).Query(ctx, QuerySpec{Collection: sd.Orders.String()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	blocker, err := admin.admin.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Rollback(ctx)
+	if _, err := blocker.Exec(ctx, fmt.Sprintf(`SELECT 1 FROM %s WHERE tenant_id = 't0' FOR UPDATE`, admin.fn("usage_daily"))); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	s.Close()
+	if took := time.Since(start); took > 9*time.Second {
+		t.Errorf("Close took %v", took)
+	}
+	for i, sd := range fixtures[1:] {
+		if u := stored(t, admin, sd.Database); u.Reads != 1 {
+			t.Errorf("tenant %d lost its counts: %+v", i+1, u)
+		}
 	}
 }
