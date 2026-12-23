@@ -8,7 +8,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/google/uuid"
 
 	"github.com/hassaans/multidb"
 	"github.com/hassaans/multidb/internal/pgtest"
@@ -67,6 +70,12 @@ func (c client) want(code int, method, path string, body any) map[string]any {
 
 func newServer(t *testing.T) *httptest.Server {
 	t.Helper()
+	srv, _ := newServerStore(t)
+	return srv
+}
+
+func newServerStore(t *testing.T) (*httptest.Server, *multidb.Store) {
+	t.Helper()
 	ctx := context.Background()
 	store, err := multidb.Open(ctx, pgtest.AppDSN(t),
 		multidb.WithSchema(pgtest.NewSchema(t)), multidb.WithAdminDSN(pgtest.AdminDSN(t)))
@@ -79,7 +88,47 @@ func newServer(t *testing.T) *httptest.Server {
 	}
 	srv := httptest.NewServer(NewHandler(store, StaticTokens{"tok-a": "tenant-a", "tok-b": "tenant-b"}))
 	t.Cleanup(srv.Close)
-	return srv
+	return srv, store
+}
+
+func TestQuotaAndIndexRoutes(t *testing.T) {
+	srv, store := newServerStore(t)
+	a := client{t: t, base: srv.URL, token: "tok-a"}
+	b := client{t: t, base: srv.URL, token: "tok-b"}
+	dbID := a.want(http.StatusCreated, "POST", "/v1/databases", map[string]any{"name": "shop"})["id"].(string)
+	colID := a.want(http.StatusCreated, "POST", "/v1/databases/"+dbID+"/collections", map[string]any{"name": "orders"})["id"].(string)
+	for _, f := range []map[string]any{{"name": "status", "type": "text"}, {"name": "tags", "type": "json"}} {
+		a.want(http.StatusCreated, "POST", "/v1/collections/"+colID+"/fields", f)
+	}
+
+	// The host sets quotas; tenants see 402 and their usage.
+	if err := store.SetDatabaseSettings(context.Background(), "tenant-a", uuid.MustParse(dbID), json.RawMessage(`{"max_records":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	docs := map[string]any{"docs": []any{map[string]any{"status": "open"}}}
+	a.want(http.StatusCreated, "POST", "/v1/collections/"+colID+"/records", docs)
+	a.want(http.StatusPaymentRequired, "POST", "/v1/collections/"+colID+"/records", docs)
+	if st := a.want(http.StatusOK, "GET", "/v1/databases/"+dbID+"/stats", nil); st["records"] != 1.0 || st["bytes"].(float64) <= 0 {
+		t.Fatalf("stats: %v", st)
+	}
+	b.want(http.StatusNotFound, "GET", "/v1/databases/"+dbID+"/stats", nil)
+
+	// Indexes.
+	path := "/v1/collections/" + colID + "/indexes"
+	if ix := a.want(http.StatusCreated, "POST", path, map[string]any{"field": "status"}); ix["field"] != "status" || ix["ready"] != true {
+		t.Fatalf("create index: %v", ix)
+	}
+	a.want(http.StatusBadRequest, "POST", path, map[string]any{"field": "tags"})
+	a.want(http.StatusBadRequest, "POST", path, map[string]any{"field": "nope"})
+	b.want(http.StatusNotFound, "POST", path, map[string]any{"field": "status"})
+	if list := a.want(http.StatusOK, "GET", path, nil); len(list["indexes"].([]any)) != 1 {
+		t.Fatalf("list indexes: %v", list)
+	}
+	a.want(http.StatusNoContent, "DELETE", path+"/status", nil)
+	a.want(http.StatusNotFound, "DELETE", path+"/status", nil)
+	if list := a.want(http.StatusOK, "GET", path, nil); len(list["indexes"].([]any)) != 0 {
+		t.Fatalf("list after drop: %v", list)
+	}
 }
 
 func TestEndToEnd(t *testing.T) {
@@ -190,6 +239,20 @@ func TestStaticTokensAuthenticator(t *testing.T) {
 	for _, bad := range []string{"abc", "=tenant", "abc=", "abc=tenant-1,abc=tenant-2"} {
 		if _, err := ParseStaticTokens(bad); err == nil {
 			t.Errorf("%q should be rejected", bad)
+		}
+	}
+}
+
+func TestErrorBody(t *testing.T) {
+	for err, want := range map[error]string{
+		&multidb.Error{Kind: multidb.ErrQuota, Message: "full", Code: "MD005", Detail: multidb.ErrorDetail{Resource: "records", Max: 5}}: `{"error":"multidb: quota exceeded: full","code":"MD005","resource":"records","max":5,"used":0}`,
+		&multidb.Error{Kind: multidb.ErrUnknownField, Message: "x", Code: "MD001", Detail: multidb.ErrorDetail{Field: "x"}}:              `{"error":"multidb: unknown field: x","code":"MD001","field":"x"}`,
+		fmt.Errorf("boom"): `{"error":"internal error"}`,
+	} {
+		rec := httptest.NewRecorder()
+		fail(rec, err)
+		if got := strings.TrimSpace(rec.Body.String()); got != want {
+			t.Errorf("want %s\ngot  %s", want, got)
 		}
 	}
 }

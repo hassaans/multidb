@@ -28,6 +28,9 @@ func NewHandler(store *multidb.Store, auth Authenticator) http.Handler {
 	mux.HandleFunc("GET /v1/databases", h.listDatabases)
 	mux.HandleFunc("POST /v1/databases", h.createDatabase)
 	mux.HandleFunc("DELETE /v1/databases/{id}", h.deleteDatabase)
+	// There is no route for database settings: they hold the quotas, which are the
+	// operator's to set (Store.SetDatabaseSettings).
+	mux.HandleFunc("GET /v1/databases/{id}/stats", h.databaseStats)
 	mux.HandleFunc("GET /v1/databases/{id}/collections", h.listCollections)
 	mux.HandleFunc("POST /v1/databases/{id}/collections", h.createCollection)
 	mux.HandleFunc("PATCH /v1/collections/{id}", h.renameCollection)
@@ -36,6 +39,9 @@ func NewHandler(store *multidb.Store, auth Authenticator) http.Handler {
 	mux.HandleFunc("POST /v1/collections/{id}/fields", h.addField)
 	mux.HandleFunc("PATCH /v1/fields/{id}", h.updateField)
 	mux.HandleFunc("DELETE /v1/fields/{id}", h.deleteField)
+	mux.HandleFunc("GET /v1/collections/{id}/indexes", h.listIndexes)
+	mux.HandleFunc("POST /v1/collections/{id}/indexes", h.createIndex)
+	mux.HandleFunc("DELETE /v1/collections/{id}/indexes/{field}", h.dropIndex)
 	mux.HandleFunc("POST /v1/collections/{id}/records", h.insert)
 	mux.HandleFunc("DELETE /v1/collections/{id}/records", h.deleteRecords)
 	mux.HandleFunc("GET /v1/collections/{id}/records/{rid}", h.get)
@@ -102,6 +108,19 @@ func (h *handler) deleteDatabase(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *handler) databaseStats(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r, "id")
+	if !ok {
+		return
+	}
+	st, err := h.tenant(r).DatabaseStats(r.Context(), id)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
 }
 
 // ---------------------------------------------------------------------------
@@ -232,6 +251,59 @@ func (h *handler) deleteField(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.tenant(r).DeleteField(r.Context(), id); err != nil {
+		fail(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// ---------------------------------------------------------------------------
+// Indexes
+// ---------------------------------------------------------------------------
+
+func (h *handler) listIndexes(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r, "id")
+	if !ok {
+		return
+	}
+	indexes, err := h.tenant(r).ListIndexes(r.Context(), id)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if indexes == nil {
+		indexes = []multidb.Index{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"indexes": indexes})
+}
+
+// createIndex answers when the index is ready. A service with large collections would run
+// CreateIndex in a job and let clients poll the list for "ready".
+func (h *handler) createIndex(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		Field string `json:"field"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	ix, err := h.tenant(r).CreateIndex(r.Context(), id, req.Field)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, ix)
+}
+
+func (h *handler) dropIndex(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r, "id")
+	if !ok {
+		return
+	}
+	if err := h.tenant(r).DropIndex(r.Context(), id, r.PathValue("field")); err != nil {
 		fail(w, err)
 		return
 	}
@@ -385,11 +457,27 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-// writeErr answers with {"error": "..."}; 5xx details are logged, not leaked.
+// writeErr answers with {"error": "..."} and what else is known of code, resource, max, used
+// and field; 5xx details are logged, not leaked.
 func writeErr(w http.ResponseWriter, code int, err error) {
 	if code >= 500 {
 		log.Printf("error: %v", err)
 		err = errors.New("internal error")
 	}
-	writeJSON(w, code, map[string]string{"error": err.Error()})
+	body := struct {
+		Error    string `json:"error"`
+		Code     string `json:"code,omitempty"`
+		Resource string `json:"resource,omitempty"`
+		Max      int64  `json:"max,omitempty"`
+		Used     *int64 `json:"used,omitempty"` // 0 is worth telling
+		Field    string `json:"field,omitempty"`
+	}{Error: err.Error()}
+	var e *multidb.Error
+	if errors.As(err, &e) {
+		body.Code, body.Resource, body.Max, body.Field = e.Code, e.Detail.Resource, e.Detail.Max, e.Detail.Field
+		if e.Detail.Max > 0 {
+			body.Used = &e.Detail.Used
+		}
+	}
+	writeJSON(w, code, body)
 }

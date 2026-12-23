@@ -32,8 +32,8 @@ type QuerySpec struct {
 // field → {"$op": value}, plus "$and", "$or" and "$not".
 type Filter map[string]any
 
-// Sort orders by one field. Dir is "asc" (default) or "desc".
-// In v1 every sort field must share one direction so keyset cursors stay simple.
+// Sort orders by one field, or by "created_at" or "updated_at". Dir is "asc" (default) or "desc".
+// Each field has its own direction; missing values come last ascending, first descending.
 type Sort struct {
 	Field string `json:"field"`
 	Dir   string `json:"dir,omitempty"`
@@ -61,7 +61,9 @@ var Operators = []string{
 type QueryResult struct {
 	Rows   []json.RawMessage `json:"rows"`
 	Cursor *string           `json:"cursor"` // nil when there is no next page
-	Stats  struct {
+	// Truncated reports that an aggregate has more groups than Limit; the rest was left out.
+	Truncated bool `json:"truncated"`
+	Stats     struct {
 		Ms float64 `json:"ms"`
 	} `json:"stats"`
 }

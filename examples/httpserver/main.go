@@ -13,19 +13,29 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/hassaans/multidb"
 )
 
 func main() {
-	ctx := context.Background()
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	tokens, err := ParseStaticTokens(os.Getenv("MULTIDB_TOKENS"))
 	if err != nil {
-		log.Fatalf("MULTIDB_TOKENS: %v", err)
+		return fmt.Errorf("MULTIDB_TOKENS: %w", err)
 	}
 	opts := []multidb.Option{multidb.WithMaxConns(4)}
 	if s := os.Getenv("MULTIDB_SCHEMA"); s != "" {
@@ -36,20 +46,29 @@ func main() {
 	}
 	store, err := multidb.Open(ctx, os.Getenv("MULTIDB_DSN"), opts...)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
-	defer store.Close()
+	defer store.Close() // also writes the usage counted since the last flush
 	ectx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	if err := store.Ensure(ectx); err != nil {
-		log.Fatal(err)
+		return err
 	}
-	cancel()
 
 	addr := ":8080"
 	if p := os.Getenv("PORT"); p != "" {
 		addr = ":" + p
 	}
 	srv := &http.Server{Addr: addr, Handler: NewHandler(store, tokens), ReadHeaderTimeout: 10 * time.Second}
+	failed := make(chan error, 1)
+	go func() { failed <- srv.ListenAndServe() }()
 	log.Printf("listening on %s", addr)
-	log.Fatal(srv.ListenAndServe())
+	select {
+	case err := <-failed:
+		return err
+	case <-ctx.Done():
+	}
+	sctx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelShutdown()
+	return srv.Shutdown(sctx)
 }

@@ -17,8 +17,10 @@ supabase db push
 ```
 
 The script is idempotent and records its version in `multidb._schema`, so a later `Ensure`
-from Go is a no-op. It creates the `multidb_app` role (NOLOGIN) if it can, and grants the
-PostgREST `authenticated` role access to the tables (under RLS) and functions.
+from Go is a no-op. To upgrade, generate it again with the new version and ship it as another
+migration, or run the new `Ensure`; both upgrade an existing install in place. It creates the
+`multidb_app` role (NOLOGIN) if it can, and grants the PostgREST `authenticated` role access to
+the tables (under RLS) and functions.
 
 ## 2. Expose the schema to PostgREST
 
@@ -67,6 +69,8 @@ The complete example lives in [`examples/supabase`](../examples/supabase).
 it, otherwise `auth.uid()::text`. Signed-in users are therefore tenants automatically.
 Anonymous requests have no tenant and see nothing. Errors raised by the functions arrive
 in `error.code` (`MD001`…`MD007`, see [`spec.md`](spec.md#errors)) and `error.message`.
+`error.details` is a JSON string with the [fields for programs](spec.md#error-fields), such as
+which limit was hit.
 
 ## Go services through the pooler
 
@@ -93,13 +97,29 @@ s, err := multidb.Open(ctx,
 
 ## Limits for RPC callers
 
-The Go options do not apply to PostgREST callers. Set the equivalents per role:
+The Go options do not apply to PostgREST callers. They get the defaults, or what you set:
 
 ```sql
-ALTER ROLE authenticated SET multidb.max_limit = '200';
-ALTER ROLE authenticated SET multidb.max_groups = '1000';
-ALTER ROLE authenticated SET multidb.statement_timeout = '3s';
+-- How long a statement of a signed-in user may run.
+ALTER ROLE authenticated SET statement_timeout = '5s';
+NOTIFY pgrst, 'reload config';
+
+-- Lower caps than the defaults. On the role PostgREST logs in with, not on authenticated.
+ALTER ROLE authenticator SET multidb.max_limit = '200';
+ALTER ROLE authenticator SET multidb.max_groups = '1000';
+ALTER ROLE authenticator SET multidb.max_response_bytes = '1048576';
+ALTER ROLE authenticator SET multidb.max_expand_ids = '200';
 ```
+
+PostgREST switches to `authenticated` inside a connection of `authenticator`, and carries over
+only settings Postgres itself knows. `multidb.*` settings on `authenticated`, which v0.1
+suggested, are ignored. On `authenticator` they apply to its new connections, so restart the API
+once, or end the old ones as `postgres`:
+`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'authenticator'`.
+
+Set `statement_timeout` itself, not the `multidb.statement_timeout` that v0.1 suggested. That one
+is applied inside the function, when the clock of the running statement has already started, so
+it never stops the query it was meant for.
 
 ## Usage metering
 
@@ -112,3 +132,40 @@ SELECT cron.schedule('multidb-snapshot', '5 0 * * *', $$SELECT multidb.snapshot_
 
 Or call `Store.Snapshot` from a scheduled job. Read totals with `Store.Usage` or straight
 from the two tables as `postgres`.
+
+RPC calls are counted immediately. Go services write their counts every few seconds; see
+[Usage counters](spec.md#usage-counters), in particular for Lambda.
+
+## Quotas
+
+Set limits as `postgres`, from the SQL editor or with `Store.SetDatabaseSettings`:
+
+```sql
+UPDATE multidb.databases SET settings = settings || '{"max_records": 10000, "max_bytes": 50000000, "max_record_bytes": 65536}'
+ WHERE id = '…';
+```
+
+Exceeding one fails with `error.code` `MD005`, a record that is too large with `MD004`. Clients can show how full a database is:
+
+```ts
+const { data } = await db.rpc('database_stats', { dbid: shop.id })
+// { records: 120, bytes: 18342 }
+```
+
+Signed-in users can create and rename their databases but not write `settings`, so the limits
+stay in your hands. This is new in v0.2; a client that stored something of its own in
+`settings` needs a table of yours for it, or `GRANT UPDATE (settings) ON multidb.databases TO
+authenticated` if you set no limits.
+
+A user can still create further databases, each without a limit. If that matters, also
+revoke `INSERT` and create databases from your backend.
+
+## Field indexes
+
+Building an index takes DDL rights and cannot run inside a function, so it is done from Go:
+`Tenant.CreateIndex` with the admin DSN set, on the direct or session-mode connection (port
+5432), not the transaction-mode pooler. Once built, indexes also speed up `rpc('query')`.
+
+Clients that delete collections or databases through PostgREST leave the index behind. Call
+`Store.PruneIndexes` from a scheduled job. Renaming, retyping or deleting an indexed field
+through PostgREST is refused (`MD007`) until its index is dropped.

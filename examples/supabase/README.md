@@ -17,8 +17,9 @@ Auth providing the tenant (`auth.uid()`). No server of your own is needed.
 2. Optional limits for RPC callers:
 
    ```sql
-   ALTER ROLE authenticated SET multidb.max_limit = '200';
-   ALTER ROLE authenticated SET multidb.statement_timeout = '3s';
+   ALTER ROLE authenticator SET multidb.max_limit = '200'; -- for new connections
+   ALTER ROLE authenticated SET statement_timeout = '5s';
+   NOTIFY pgrst, 'reload config';
    ```
 
 3. Use [`client.ts`](client.ts).
