@@ -7,7 +7,7 @@ your deployment against it.
 ## Tenancy
 
 - Every tenant table (`databases`, `collections`, `fields`, `records`, `field_indexes`,
-  `usage_daily`, `usage_snapshot`) has a `tenant_id text NOT NULL` column and one policy:
+  `_database_totals`, `usage_daily`, `usage_snapshot`) has a `tenant_id text NOT NULL` column and one policy:
   `USING (tenant_id = current_tenant()) WITH CHECK (tenant_id = current_tenant())`.
 - `current_tenant()` returns the transaction-local setting `app.tenant_id` if it is
   non-blank, else `auth.uid()::text` when a Supabase `auth` schema exists, else NULL.
@@ -15,9 +15,9 @@ your deployment against it.
 - Child rows reference `(parent_id, tenant_id)` through composite foreign keys. Foreign
   keys are checked as the table owner and ignore RLS, so without the tenant in the key a
   tenant could hang rows off a parent it only knew the id of.
-- All functions are `SECURITY INVOKER`, with [one exception](#the-security-definer-function).
-  The caller's role and tenant decide what they can touch. Record metadata is appended after document data so a field
-  cannot shadow `id`, `created_at` or `updated_at` (those names are rejected anyway).
+- All functions are `SECURITY INVOKER`, with [three exceptions](#security-definer-functions).
+  The caller's role and tenant decide what they can touch. Record metadata is appended after
+  document data so a field cannot shadow `id`, `created_at` or `updated_at` (those names are rejected anyway).
 
 ## What the Go layer trusts
 
@@ -29,9 +29,16 @@ The Go side refuses an empty tenant id with `ErrForbidden` rather than passing i
 
 | Role | Used for | Must be |
 |---|---|---|
-| admin (`postgres` on Supabase) | `Ensure`, `Snapshot`, `Usage`, `SetDatabaseSettings`, `PruneIndexes`, building and dropping field indexes | Schema owner. Bypasses RLS. Never used for tenant queries. |
+| admin (`postgres` on Supabase) | `Ensure`, `EnsureGrants`, `Snapshot`, `Usage`, `UsageDaily`, `SetDatabaseSettings`, `PruneIndexes`, building and dropping field indexes | Schema owner. Bypasses RLS. Never used for tenant queries. |
 | `multidb_app` | The Go query pool | A plain login role: not a superuser, not the owner, no `BYPASSRLS`. |
 | `authenticated` (Supabase) | PostgREST callers | Granted table access under RLS and `EXECUTE` on the functions. |
+
+Tenant roles cannot call `snapshot_usage()`, which covers all tenants, and can only read
+`field_indexes` and `_database_totals`. `authenticated` cannot write `databases.settings`.
+
+A dump taken or restored with `--no-privileges` loses all of this. `Ensure` notices and grants it
+again. It leaves privileges you took away yourself as they are; `EnsureGrants` restores
+everything to the state of a fresh install.
 
 `Ensure` creates `multidb_app` as NOLOGIN when it has permission; you give it a password
 and `LOGIN`. If the role cannot be created, create it yourself before running `Ensure`.
@@ -45,9 +52,15 @@ WHERE rolname = current_user` must return `false, false`, and
 - The spec is compiled to SQL in PL/pgSQL. Field names are looked up in the collection's
   field map before use and quoted with `format('%L'/'%I')`; values are bound as parameters
   through a single `jsonb` argument. Nothing from the spec is spliced into SQL as text.
-- `statement_timeout` is set per transaction by the Go side (`WithStatementTimeout`) or per
-  role for RPC callers (`multidb.statement_timeout`). Page size and group cardinality are
-  capped (`max_limit`, `max_groups`). A timed-out query surfaces as `ErrLimitExceeded`.
+- `statement_timeout` is set per transaction by the Go side (`WithStatementTimeout`). For RPC
+  callers set it on the role: `ALTER ROLE authenticated SET statement_timeout = '5s'`. A function
+  cannot shorten the statement it runs in, so v0.1's `multidb.statement_timeout` does not
+  protect you. A timed-out query surfaces as `ErrLimitExceeded`.
+- Page size, groups, embedded records and the bytes of a response are capped (`max_limit`,
+  `max_groups`, `max_expand_ids`, `max_response_bytes`), before the answer is built. A caller who
+  can run arbitrary SQL can raise the caps, a PostgREST caller cannot.
+- Filter values are checked against the field type first. Where Postgres still refuses a stored
+  value, its message, which quotes the value, is replaced by a generic one.
 - Cursors are base64 JSON of the sort and the last row's sort values. They carry nothing the
   caller has not seen, are checked against the spec's sort and bound as parameters. A forged
   one only moves the starting point within the tenant's own rows.
@@ -65,10 +78,15 @@ keeps that safe:
 - Index names are `mdx_` plus a hash of collection, field and type. They are computed, never
   read from a table, so nothing stored can point a `DROP INDEX` at something else.
 - Tenant roles can only read `field_indexes`. Rows are written by the admin connection.
-- The number per tenant is capped (`WithMaxIndexes`). Indexes cost disk and write time on a
+- The numbers per tenant and in total are capped (`WithMaxIndexes`, `WithMaxTotalIndexes`).
+  Indexes cost disk and write time on a
   table all tenants share, so expose the call with that in mind.
 
-### The SECURITY DEFINER function
+## SECURITY DEFINER functions
+
+Three internal functions run as the schema owner. All pin `search_path` to `pg_catalog`.
+
+### _index_candidates
 
 Under RLS, Postgres evaluates the policy before any condition that is not marked leakproof.
 JSON access and casts are not, so for a tenant role such a condition can never use an index.
@@ -79,21 +97,31 @@ JSON access and casts are not, so for a tenant role such a condition can never u
 - The filter goes through the same compiler as every other filter; values are parameters.
 - It returns ids of the tenant's own rows only, at most 5,000. `query()` then applies the
   whole filter again under RLS, so a mistake here could not return another tenant's record.
-- `search_path` is pinned to `pg_catalog`.
 
 It needs an owner that bypasses the policies, which the owner of a table does unless you
 set `FORCE ROW LEVEL SECURITY`. With that set, indexes stop helping filters; isolation is
 not affected.
 
+### _count_records and _delete_collection_records
+
+The triggers that keep `_database_totals`, on which the quotas rest. They run as the owner so
+that tenant roles need no write access to the totals, which would let them reset their own.
+
+- They take no arguments. What they count or delete follows from the rows of the statement that
+  fired them, which passed RLS, or from the collection being deleted.
+- They refuse to run on any other table, and tenant roles have no `EXECUTE` on them, so nobody can
+  attach them to a table of their own and feed them forged rows.
+
 ## Quotas
 
-- Quotas live in `databases.settings`, a row the tenant owns. `UpdateDatabaseSettings`, and
-  on Supabase a plain table update, let a tenant change its own. If the limits are yours to
-  set, use `Store.SetDatabaseSettings`, do not expose the tenant method, and on Supabase
-  apply the [column grants](supabase.md#quotas).
+- Quotas live in `databases.settings`. `authenticated` cannot write that column, neither when
+  creating a database nor later. `multidb_app` can, for `Tenant.UpdateDatabaseSettings`: if the
+  limits are yours to set, use `Store.SetDatabaseSettings` and do not expose the tenant method.
+- They count uncompressed bytes, so a document that compresses well does not get past them.
+- A collection cannot be moved to another database, which would move records past its quota.
 - They limit one database, not a tenant. Limit how many databases a tenant can create in
   your service if that matters.
-- Writers to a limited database queue on one row lock, so a tenant can slow down its own
+- Writers to one database queue on the row with its totals, so a tenant can slow down its own
   database but not others.
 
 ## Known limitations

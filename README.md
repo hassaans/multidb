@@ -83,13 +83,15 @@ to `rpc('query', { spec })` on Supabase.
 Operators: `$eq $ne $gt $gte $lt $lte $in $nin $exists $contains $startsWith` on fields,
 `$and $or $not` to combine. Field types: `text number boolean date datetime json relation
 relation_many`. Sort by up to three fields, each in its own direction. Pagination is
-keyset-based and stable under concurrent writes. The full contract, including error codes, is in [`docs/spec.md`](docs/spec.md).
+keyset-based and stable under concurrent writes. Pages, embedded records and the size of a
+response are capped. The full contract, including error codes, is in [`docs/spec.md`](docs/spec.md).
 
 ## Quotas, relations, indexes, usage
 
 ```go
-// Limit a database. Inserts and updates beyond it fail with multidb.ErrQuota.
-s.SetDatabaseSettings(ctx, userID, shop.ID, json.RawMessage(`{"max_records": 10000, "max_bytes": 50000000}`))
+// Limit a database. Inserts and updates beyond it fail with multidb.ErrQuota, and a
+// *multidb.Error says which limit, how high it is and how much is used.
+s.SetDatabaseSettings(ctx, userID, shop.ID, json.RawMessage(`{"max_records": 10000, "max_bytes": 50000000, "max_record_bytes": 65536}`))
 stats, _ := t.DatabaseStats(ctx, shop.ID) // what it holds now: Records, Bytes
 
 // A relation with a target only accepts records of that collection.
@@ -100,22 +102,32 @@ t.AddField(ctx, orders.ID, multidb.FieldSpec{Name: "customer", Type: multidb.Typ
 t.CreateIndex(ctx, orders.ID, "amount")
 
 // Reads, writes and rows per day. Counted in memory and written every 5 seconds.
-usage, _ := s.Usage(ctx, shop.ID.String(), from, to)
+usage, _ := s.Usage(ctx, shop.ID.String(), from, to)       // the sum
+perDay, _ := s.UsageDaily(ctx, shop.ID.String(), from, to) // one entry per UTC day
 ```
 
 - `Close` writes the usage still in memory, so call it on shutdown. On AWS Lambda call
   `s.FlushUsage(ctx)` before returning, or open with `multidb.WithUsageFlushInterval(0)`.
+- `multidb.WithUsageFlushErrorHandler(fn)` hears about usage that could not be written.
 - Run `s.Snapshot(ctx)` and `s.PruneIndexes(ctx)` from a daily job.
 
 ## Upgrading from v0.1
 
-`Ensure` with the new version (or the new `multidb-sql` script) upgrades in place; there is
-no data migration and the Go API only gained methods. Worth knowing:
+`Ensure` with the new version (or the new `multidb-sql` script) upgrades in place; the Go API
+only gained methods. Worth knowing:
 
 - Run `Ensure` before the new code serves traffic: it needs the new functions. Services
   still on v0.1 keep working on the upgraded schema.
+- The upgrade counts all records once and holds back writes while it does.
+- A response is limited to 4 MiB and 500 embedded records. Raise `WithMaxResponseBytes` and
+  `WithMaxExpandIDs` if you need more.
+- Bytes in `Usage` and in new snapshots are the length of the documents as JSON, no longer
+  their compressed size.
+- Specs that used to fail with a raw Postgres error, or `$in` with values of another type, now
+  fail with a typed one.
+- On Supabase, `authenticated` can no longer write `databases.settings`.
 - If your query role is not `multidb_app` or `authenticated`, run
-  `GRANT SELECT ON multidb.field_indexes TO <role>`.
+  `GRANT SELECT ON multidb.field_indexes, multidb._database_totals TO <role>`.
 - Relation fields that already name a `collection` are now enforced on write.
 - Dates without an offset are read as UTC whatever the session says, and words like `today`
   are refused.
@@ -150,8 +162,8 @@ no extra configuration. Details: [`docs/supabase.md`](docs/supabase.md) and
   owner; both bypass RLS. `Ensure` creates `multidb_app` for that purpose.
 - Child tables reference `(parent_id, tenant_id)`, so a tenant cannot attach rows to a
   parent it merely knows the id of.
-- SQL functions are `SECURITY INVOKER`, except one internal helper that lets filters use field
-  indexes. It matches the tenant itself and returns only ids, which are read under RLS.
+- SQL functions are `SECURITY INVOKER`, except three internal ones: a lookup that lets filters use
+  field indexes, and two triggers that keep the totals quotas are checked against.
 - Tenants never supply SQL. Indexes are built by the admin role from the declared field.
 
 Read [`docs/security.md`](docs/security.md) before deploying.

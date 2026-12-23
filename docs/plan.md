@@ -122,16 +122,23 @@ one Codex review per PR.
 
 One new migration, `sql/003_v0_2.sql`; 001 and 002 are frozen as released in v0.1.0.
 
-- Quotas: `max_records` and `max_bytes` in `databases.settings`, enforced by a trigger under
-  a row lock, so direct table writes are covered. Only growth is refused.
+- Quotas: `max_records`, `max_bytes` and `max_record_bytes` in `databases.settings`, enforced by
+  triggers, so direct table writes are covered. Only growth is refused. The totals are kept in
+  `_database_totals` and count uncompressed bytes.
+- Limits on a response: bytes and embedded records, checked before the answer is built.
+- Errors carry fields for programs, in `DETAIL` and in `multidb.Error`.
 - Relation targets: checked when a field is defined, when a record is written, and in `expand`.
 - Sort: a direction per field; cursors carry the sort they belong to.
 - Field indexes: `CreateIndex`, `DropIndex`, `ListIndexes`, `PruneIndexes`. Finding: under
   RLS Postgres never uses an expression index for a tenant's filter, because JSON access and
   casts are not leakproof (17 ms against 0.02 ms on 100,000 records). One
   `SECURITY DEFINER` helper looks up candidate ids; see `docs/security.md`.
-- Usage: counted in memory by Go callers, flushed every 5 seconds and on `Close`.
+- Usage: counted in memory by Go callers, flushed every 5 seconds and on `Close`. UTC days.
+- Field changes and writes: a fair advisory lock in front of the row locks. `FOR KEY SHARE` alone
+  is not enough, since it conflicts with nothing weaker than `FOR UPDATE`, and a waiting
+  `FOR UPDATE` does not hold back new sharers.
+- An independent review of the first version found 2 critical and 12 major defects; each has a
+  regression test.
 - CI: Postgres 14 to 17 as service containers, next to the embedded one.
 
-Not done: indexes for `$or`, `$startsWith` and `$contains`, a running quota total instead of
-counting on every write, and quotas per tenant.
+Not done: indexes for `$or`, `$startsWith` and `$contains`, and quotas per tenant.
