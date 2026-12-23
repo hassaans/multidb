@@ -33,7 +33,7 @@ type QuerySpec struct {
 type Filter map[string]any
 
 // Sort orders by one field. Dir is "asc" (default) or "desc".
-// In v1 every sort field must share one direction so keyset cursors stay simple.
+// Each field has its own direction; missing values come last ascending, first descending.
 type Sort struct {
 	Field string `json:"field"`
 	Dir   string `json:"dir,omitempty"`

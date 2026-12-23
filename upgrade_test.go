@@ -134,19 +134,19 @@ func catalog(t *testing.T, s *Store) map[string]string {
 	t.Helper()
 	rows, err := s.admin.Query(context.Background(), `
 		SELECT 'function ' || p.oid::regprocedure, pg_get_functiondef(p.oid) || coalesce(p.proacl::text, '')
-		  FROM pg_proc p WHERE p.pronamespace = $1::regnamespace
+		  FROM pg_proc p WHERE p.pronamespace = $1::text::regnamespace
 		UNION ALL
 		SELECT 'column ' || a.attrelid::regclass || '.' || a.attname, format_type(a.atttypid, a.atttypmod) || a.attnotnull
-		  FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relnamespace = $1::regnamespace AND c.relkind = 'r' AND a.attnum > 0
+		  FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relnamespace = $1::text::regnamespace AND c.relkind = 'r' AND a.attnum > 0
 		UNION ALL
-		SELECT 'table ' || c.oid::regclass, c.relrowsecurity || coalesce(c.relacl::text, '') FROM pg_class c WHERE c.relnamespace = $1::regnamespace AND c.relkind = 'r'
+		SELECT 'table ' || c.oid::regclass, c.relrowsecurity || coalesce(c.relacl::text, '') FROM pg_class c WHERE c.relnamespace = $1::text::regnamespace AND c.relkind = 'r'
 		UNION ALL
 		SELECT 'trigger ' || t.tgrelid::regclass || '.' || t.tgname, pg_get_triggerdef(t.oid)
-		  FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relnamespace = $1::regnamespace AND NOT t.tgisinternal
+		  FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE c.relnamespace = $1::text::regnamespace AND NOT t.tgisinternal
 		UNION ALL
-		SELECT 'policy ' || tablename || '.' || policyname, qual || with_check FROM pg_policies WHERE schemaname = $1
+		SELECT 'policy ' || tablename || '.' || policyname, qual || with_check FROM pg_policies WHERE schemaname = $1::text
 		UNION ALL
-		SELECT 'index ' || indexname, indexdef FROM pg_indexes WHERE schemaname = $1 AND indexname NOT LIKE 'mdx\_%'`, s.schema)
+		SELECT 'index ' || indexname, indexdef FROM pg_indexes WHERE schemaname = $1::text AND indexname NOT LIKE 'mdx\_%'`, s.schema)
 	if err != nil {
 		t.Fatal(err)
 	}

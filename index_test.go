@@ -6,13 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/hassaans/multidb/internal/pgtest"
 )
@@ -55,33 +56,39 @@ func wantPhysical(t *testing.T, s *Store, n int, when string) {
 	}
 }
 
-// wantIndexScan repeats fn until Postgres reports a scan of the only expression index.
-// Statistics are flushed at most once a second, hence the loop.
-func wantIndexScan(t *testing.T, s *Store, what string, fn func()) {
+// plans runs a query as the tenant's role and returns the plan of every statement inside
+// the SQL function, which auto_explain sends as notices.
+func plans(t *testing.T, s *Store, tenant string, spec QuerySpec) string {
 	t.Helper()
-	scans := func() (n int64) {
-		if err := s.admin.QueryRow(context.Background(), `
-			SELECT coalesce(sum(idx_scan), 0) FROM pg_stat_all_indexes
-			 WHERE schemaname = $1 AND indexrelname LIKE 'mdx\_%'`, s.schema).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		return n
+	ctx := context.Background()
+	cfg, err := pgx.ParseConfig(pgtest.AdminDSN(t))
+	if err != nil {
+		t.Fatal(err)
 	}
-	// Let scans from earlier work reach the counters first.
-	before := scans()
-	for i := 0; i < 12; i++ {
-		time.Sleep(100 * time.Millisecond)
-		if n := scans(); n != before {
-			before, i = n, 0
+	var out strings.Builder
+	cfg.OnNotice = func(_ *pgconn.PgConn, n *pgconn.Notice) { out.WriteString(n.Message + "\n") }
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	spec.V = 1
+	body, _ := json.Marshal(spec)
+	for _, q := range []string{
+		`LOAD 'auto_explain'`, `SET auto_explain.log_min_duration = 0`, `SET auto_explain.log_nested_statements = on`,
+		`SET auto_explain.log_level = notice`, `SET ROLE ` + pgtest.AppRole,
+	} {
+		if _, err := conn.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	for deadline := time.Now().Add(6 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
-		fn()
-		if scans() > before {
-			return
-		}
+	if _, err := conn.Exec(ctx, `SELECT set_config('app.tenant_id', $1, false)`, tenant); err != nil {
+		t.Fatal(err)
 	}
-	t.Errorf("%s: the index was never scanned", what)
+	if _, err := conn.Exec(ctx, fmt.Sprintf(`SELECT %s($1::jsonb)`, s.fn("query")), string(body)); err != nil {
+		t.Fatal(err)
+	}
+	return out.String()
 }
 
 func mustIndex(t *testing.T, tn *Tenant, collection uuid.UUID, field string) {
@@ -264,7 +271,11 @@ func TestIndexSpeedsQueriesWithoutChangingThem(t *testing.T) {
 					t.Errorf("%s: the index changed the answer: %d rows, then %d", p.name, len(before[i]), len(after))
 				}
 				if p.scan {
-					wantIndexScan(t, s, p.name, func() { run(p.spec) })
+					spec := p.spec
+					spec.Collection = col.String()
+					if plan := plans(t, s, "t1", spec); !regexp.MustCompile(`Index Scan.* (using|on) mdx_`).MatchString(plan) {
+						t.Errorf("%s: the index was not used:\n%s", p.name, plan)
+					}
 				}
 			}
 			if err := tn.DropIndex(ctx, col, field); err != nil {

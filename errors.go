@@ -53,6 +53,8 @@ func wrap(err error) error {
 		switch pgErr.Code {
 		case "57014": // query_canceled: statement_timeout
 			return &Error{Kind: ErrLimitExceeded, Message: "statement timeout"}
+		case "54000": // program_limit_exceeded: a value larger than an index entry can be
+			return &Error{Kind: ErrLimitExceeded, Message: "value too long for an indexed field"}
 		case "23505": // unique_violation: a name already taken within its parent
 			return &Error{Kind: ErrConflict, Message: "duplicate name"}
 		case "23503": // foreign_key_violation: the parent is missing or belongs to another tenant

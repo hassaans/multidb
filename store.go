@@ -3,6 +3,7 @@ package multidb
 import (
 	"context"
 	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -11,8 +12,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -30,6 +33,14 @@ type Store struct {
 	timeout   time.Duration
 	maxLimit  int
 	maxGroups int
+
+	maxIndexes int
+	usage      usageBuffer
+
+	// open is held for reading by every tenant call and for writing by Close, which
+	// therefore waits for running calls and flushes their usage too.
+	open   sync.RWMutex
+	closed bool
 }
 
 // Option configures Open.
@@ -42,13 +53,17 @@ type config struct {
 	maxLimit  int
 	maxGroups int
 	maxConns  int32
+
+	maxIndexes    int
+	flushInterval time.Duration
 }
 
 // WithSchema sets the Postgres schema everything lives in (default "multidb").
 // Several independent installs can share one Postgres by using different schemas.
 func WithSchema(name string) Option { return func(c *config) { c.schema = name } }
 
-// WithAdminDSN uses a separate, more privileged connection for Ensure and Snapshot.
+// WithAdminDSN uses a separate, more privileged connection for Ensure, Snapshot, Usage,
+// SetDatabaseSettings and for building and dropping indexes.
 func WithAdminDSN(dsn string) Option { return func(c *config) { c.adminDSN = dsn } }
 
 // WithStatementTimeout caps every query (default 5s).
@@ -63,10 +78,21 @@ func WithMaxGroups(n int) Option { return func(c *config) { c.maxGroups = n } }
 // WithMaxConns sets the pool size (default 4; keep small behind a transaction-mode pooler).
 func WithMaxConns(n int32) Option { return func(c *config) { c.maxConns = n } }
 
+// WithMaxIndexes caps the field indexes one tenant can create (default 20). All tenants
+// share one records table, and every index on it adds a little planning time for everyone.
+func WithMaxIndexes(n int) Option { return func(c *config) { c.maxIndexes = n } }
+
+// WithUsageFlushInterval sets how often usage counters accumulated in memory are written
+// to usage_daily (default 5s). Zero records usage inside each call's own transaction
+// instead, as v0.1 did: slower under contention, but nothing is pending when a call
+// returns, which suits processes that are frozen or killed between requests.
+func WithUsageFlushInterval(d time.Duration) Option { return func(c *config) { c.flushInterval = d } }
+
 // Open connects to Postgres. Use a transaction-mode pooler DSN (Supavisor :6543, PgBouncer)
 // from Lambda; the pool is configured for the simple protocol so that works.
 func Open(ctx context.Context, dsn string, opts ...Option) (*Store, error) {
-	cfg := config{schema: "multidb", timeout: 5 * time.Second, maxLimit: 1000, maxGroups: 10000, maxConns: 4}
+	cfg := config{schema: "multidb", timeout: 5 * time.Second, maxLimit: 1000, maxGroups: 10000, maxConns: 4,
+		maxIndexes: 20, flushInterval: 5 * time.Second}
 	for _, o := range opts {
 		o(&cfg)
 	}
@@ -86,7 +112,8 @@ func Open(ctx context.Context, dsn string, opts ...Option) (*Store, error) {
 		}
 	}
 	return &Store{pool: pool, admin: admin, schema: cfg.schema,
-		timeout: cfg.timeout, maxLimit: cfg.maxLimit, maxGroups: cfg.maxGroups}, nil
+		timeout: cfg.timeout, maxLimit: cfg.maxLimit, maxGroups: cfg.maxGroups,
+		maxIndexes: cfg.maxIndexes, usage: usageBuffer{interval: max(cfg.flushInterval, 0)}}, nil
 }
 
 func newPool(ctx context.Context, dsn string, maxConns int32) (*pgxpool.Pool, error) {
@@ -104,8 +131,22 @@ func newPool(ctx context.Context, dsn string, maxConns int32) (*pgxpool.Pool, er
 	return pool, nil
 }
 
-// Close releases both pools.
+var errClosed = errors.New("multidb: store is closed")
+
+// Close waits for running calls, stores the usage they accumulated and releases both
+// pools. It gives the final flush ten seconds; call FlushUsage first to see its error.
 func (s *Store) Close() {
+	s.open.Lock()
+	closed := s.closed
+	s.closed = true
+	s.open.Unlock()
+	if closed {
+		return
+	}
+	s.usage.stopFlusher()
+	ctx, cancel := context.WithTimeout(context.Background(), flushTimeout)
+	defer cancel()
+	_ = s.FlushUsage(ctx)
 	if s.admin != s.pool {
 		s.admin.Close()
 	}
@@ -244,9 +285,13 @@ type Usage struct {
 	Bytes, Records         int64 // from the latest snapshot in the range
 }
 
-// Usage returns metered activity for a database between from and to (inclusive days).
+// Usage returns metered activity for a database between from and to (inclusive days). It
+// includes this Store's calls up to now; other processes' calls appear once they flush.
 func (s *Store) Usage(ctx context.Context, databaseID string, from, to time.Time) (Usage, error) {
 	var u Usage
+	if err := s.flushDatabase(ctx, databaseID); err != nil {
+		return u, err
+	}
 	err := s.admin.QueryRow(ctx, fmt.Sprintf(`
 		SELECT coalesce(sum(reads),0), coalesce(sum(writes),0), coalesce(sum(rows_out),0)
 		  FROM %s WHERE database_id = $1 AND day BETWEEN $2 AND $3`, s.fn("usage_daily")),
@@ -262,6 +307,24 @@ func (s *Store) Usage(ctx context.Context, databaseID string, from, to time.Time
 		err = nil
 	}
 	return u, wrap(err)
+}
+
+// SetDatabaseSettings replaces a database's settings on the admin connection. It is the
+// host platform's side of quotas: see Tenant.UpdateDatabaseSettings for the format. The
+// database must belong to tenantID, else ErrNotFound.
+func (s *Store) SetDatabaseSettings(ctx context.Context, tenantID string, databaseID uuid.UUID, settings json.RawMessage) error {
+	if strings.TrimSpace(tenantID) == "" {
+		return errNoTenant
+	}
+	if err := checkSettings(settings); err != nil {
+		return err
+	}
+	ct, err := s.admin.Exec(ctx, fmt.Sprintf(`UPDATE %s SET settings = $3 WHERE id = $1 AND tenant_id = $2`, s.fn("databases")),
+		databaseID, tenantID, string(settings))
+	if err == nil && ct.RowsAffected() == 0 {
+		return &Error{Kind: ErrNotFound, Message: "database not found"}
+	}
+	return wrap(err)
 }
 
 // SQL returns the complete, idempotent installation script for one schema: every
