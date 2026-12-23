@@ -45,7 +45,7 @@ func detail(t *testing.T, err, kind error, resource string) *Error {
 	if !errors.Is(err, kind) || !errors.As(err, &e) {
 		t.Fatalf("want %v (%s), got %v", kind, resource, err)
 	}
-	if e.Resource != resource || e.Code == "" {
+	if e.Detail.Resource != resource || e.Code == "" {
 		t.Fatalf("want resource %q, got %+v", resource, e)
 	}
 	return e
@@ -107,7 +107,7 @@ func TestExpandIsCapped(t *testing.T) {
 	spec := QuerySpec{Collection: hub.String(), Expand: []string{"many"}}
 
 	_, err := tn.Query(ctx, spec) // 600 references, the default cap is 500
-	if e := detail(t, err, ErrLimitExceeded, "expand_ids"); e.Max != 500 || e.Used <= 500 {
+	if e := detail(t, err, ErrLimitExceeded, "expand_targets"); e.Detail.Max != 500 || e.Detail.Used <= 500 {
 		t.Errorf("limits: %+v", e)
 	}
 	spec.Limit = 5
@@ -125,7 +125,7 @@ func TestExpandIsCapped(t *testing.T) {
 	}
 	spec.Expand = []string{"many", "one"}
 	_, err = tn.Query(ctx, spec) // both fields count
-	_ = detail(t, err, ErrLimitExceeded, "expand_ids")
+	_ = detail(t, err, ErrLimitExceeded, "expand_targets")
 
 	small, err := Open(ctx, pgtest.AppDSN(t), WithSchema(s.schema), WithMaxExpandIDs(10))
 	if err != nil {
@@ -133,7 +133,7 @@ func TestExpandIsCapped(t *testing.T) {
 	}
 	defer small.Close()
 	_, err = small.Tenant("t1").Query(ctx, QuerySpec{Collection: hub.String(), Expand: []string{"many"}, Limit: 1})
-	if e := detail(t, err, ErrLimitExceeded, "expand_ids"); e.Max != 10 || e.Used != 100 {
+	if e := detail(t, err, ErrLimitExceeded, "expand_targets"); e.Detail.Max != 10 || e.Detail.Used != 100 {
 		t.Errorf("WithMaxExpandIDs: %+v", e)
 	}
 }
@@ -147,11 +147,11 @@ func TestResponseBytesAreCapped(t *testing.T) {
 	// 50 rows with 10 targets of 60 kB each would be 30 MB. The default cap is 4 MiB.
 	_, err := tn.Query(ctx, QuerySpec{Collection: hub.String(), Expand: []string{"many"}})
 	e := detail(t, err, ErrLimitExceeded, "response_bytes")
-	if e.Max != 4<<20 {
+	if e.Detail.Max != 4<<20 {
 		t.Errorf("default cap: %+v", e)
 	}
 	// It stops at the row that crosses the line instead of adding up the other 25 MB.
-	if e.Used <= e.Max || e.Used > e.Max+700_000 {
+	if e.Detail.Used <= e.Detail.Max || e.Detail.Used > e.Detail.Max+700_000 {
 		t.Errorf("the page was measured past the cap: %+v", e)
 	}
 	if res, err := tn.Query(ctx, QuerySpec{Collection: hub.String(), Expand: []string{"many"}, Limit: 5}); err != nil || len(res.Rows) != 5 {
@@ -185,7 +185,7 @@ func TestResponseBytesAreCapped(t *testing.T) {
 			t.Errorf("%s: %d bytes refused at a cap of %d: %v", name, full, full+slack, err)
 		}
 		_, err = size(full-slack, spec)
-		if e := detail(t, err, ErrLimitExceeded, "response_bytes"); e.Max != int64(full-slack) || e.Used <= e.Max {
+		if e := detail(t, err, ErrLimitExceeded, "response_bytes"); e.Detail.Max != int64(full-slack) || e.Detail.Used <= e.Detail.Max {
 			t.Errorf("%s: %+v", name, e)
 		}
 	}
@@ -196,7 +196,7 @@ func TestResponseBytesAreCapped(t *testing.T) {
 	}
 	defer small.Close()
 	_, err = small.Tenant("t1").Query(ctx, QuerySpec{Collection: targetsID.String(), Limit: 1})
-	if e := detail(t, err, ErrLimitExceeded, "response_bytes"); e.Max != 1000 {
+	if e := detail(t, err, ErrLimitExceeded, "response_bytes"); e.Detail.Max != 1000 {
 		t.Errorf("WithMaxResponseBytes: %+v", e)
 	}
 }
@@ -424,21 +424,21 @@ func TestErrorsAreMachineReadable(t *testing.T) {
 		err  error
 		want Error
 	}{
-		{"records", records, Error{Kind: ErrQuota, Code: "MD005", Resource: "records", Max: 5, Used: 5}},
-		{"bytes", bytes, Error{Kind: ErrQuota, Code: "MD005", Resource: "bytes", Max: used + 1, Used: used}},
-		{"record_bytes", record, Error{Kind: ErrLimitExceeded, Code: "MD004", Resource: "record_bytes", Max: 10, Used: int64(len(`{"status": "0123456789"}`))}},
-		{"rows", query(QuerySpec{Collection: c, Limit: 101}), Error{Kind: ErrLimitExceeded, Code: "MD004", Resource: "rows", Max: 100, Used: 101}},
-		{"groups", query(QuerySpec{Collection: c, GroupBy: []string{"status"}}), Error{Kind: ErrLimitExceeded, Code: "MD004", Resource: "groups", Max: 1, Used: 2}},
-		{"indexes", index, Error{Kind: ErrLimitExceeded, Code: "MD004", Resource: "indexes", Max: 1, Used: 1}},
-		{"collection", noCollection, Error{Kind: ErrNotFound, Code: "MD006", Resource: "collection"}},
-		{"record", noRecord, Error{Kind: ErrNotFound, Code: "MD006", Resource: "record"}},
-		{"record, update", tn.Update(ctx, sd.Orders, uuid.New(), raw(`{}`)), Error{Kind: ErrNotFound, Code: "MD006", Resource: "record"}},
-		{"database", noDatabase, Error{Kind: ErrNotFound, Code: "MD006", Resource: "database"}},
-		{"field", tn.DeleteField(ctx, uuid.New()), Error{Kind: ErrNotFound, Code: "MD006", Resource: "field"}},
-		{"index", tn.DropIndex(ctx, sd.Orders, "amount"), Error{Kind: ErrNotFound, Code: "MD006", Resource: "index", Field: "amount"}},
-		{"relation", insert(fmt.Sprintf(`{"customer":%q}`, sd.Order[0])), Error{Kind: ErrNotFound, Code: "MD006", Resource: "relation_target", Field: "customer"}},
-		{"type", insert(`{"amount":"x"}`), Error{Kind: ErrTypeMismatch, Code: "MD003", Field: "amount"}},
-		{"unknown", insert(`{"nope":"x"}`), Error{Kind: ErrUnknownField, Code: "MD001", Field: "nope"}},
+		{"records", records, Error{Kind: ErrQuota, Code: "MD005", Detail: ErrorDetail{Resource: "records", Max: 5, Used: 5}}},
+		{"bytes", bytes, Error{Kind: ErrQuota, Code: "MD005", Detail: ErrorDetail{Resource: "bytes", Max: used + 1, Used: used}}},
+		{"record_bytes", record, Error{Kind: ErrLimitExceeded, Code: "MD004", Detail: ErrorDetail{Resource: "record_bytes", Max: 10, Used: int64(len(`{"status": "0123456789"}`))}}},
+		{"rows", query(QuerySpec{Collection: c, Limit: 101}), Error{Kind: ErrLimitExceeded, Code: "MD004", Detail: ErrorDetail{Resource: "rows", Max: 100, Used: 101}}},
+		{"groups", query(QuerySpec{Collection: c, GroupBy: []string{"status"}}), Error{Kind: ErrLimitExceeded, Code: "MD004", Detail: ErrorDetail{Resource: "groups", Max: 1, Used: 2}}},
+		{"indexes", index, Error{Kind: ErrLimitExceeded, Code: "MD004", Detail: ErrorDetail{Resource: "indexes", Max: 1, Used: 1}}},
+		{"collection", noCollection, Error{Kind: ErrNotFound, Code: "MD006", Detail: ErrorDetail{Resource: "collection"}}},
+		{"record", noRecord, Error{Kind: ErrNotFound, Code: "MD006", Detail: ErrorDetail{Resource: "record"}}},
+		{"record, update", tn.Update(ctx, sd.Orders, uuid.New(), raw(`{}`)), Error{Kind: ErrNotFound, Code: "MD006", Detail: ErrorDetail{Resource: "record"}}},
+		{"database", noDatabase, Error{Kind: ErrNotFound, Code: "MD006", Detail: ErrorDetail{Resource: "database"}}},
+		{"field", tn.DeleteField(ctx, uuid.New()), Error{Kind: ErrNotFound, Code: "MD006", Detail: ErrorDetail{Resource: "field"}}},
+		{"index", tn.DropIndex(ctx, sd.Orders, "amount"), Error{Kind: ErrNotFound, Code: "MD006", Detail: ErrorDetail{Resource: "index", Field: "amount"}}},
+		{"relation", insert(fmt.Sprintf(`{"customer":%q}`, sd.Order[0])), Error{Kind: ErrNotFound, Code: "MD006", Detail: ErrorDetail{Resource: "relation_target", Field: "customer"}}},
+		{"type", insert(`{"amount":"x"}`), Error{Kind: ErrTypeMismatch, Code: "MD003", Detail: ErrorDetail{Field: "amount"}}},
+		{"unknown", insert(`{"nope":"x"}`), Error{Kind: ErrUnknownField, Code: "MD001", Detail: ErrorDetail{Field: "nope"}}},
 	} {
 		var e *Error
 		if !errors.As(tc.err, &e) {
@@ -452,6 +452,12 @@ func TestErrorsAreMachineReadable(t *testing.T) {
 		}
 	}
 
+	// A parent that is missing or was deleted at the same moment: which one is not said.
+	_, orphan := tn.CreateCollection(ctx, uuid.New(), "c")
+	var e *Error
+	if !errors.As(orphan, &e) || !errors.Is(orphan, ErrNotFound) || e.Code != "23503" || e.Detail != (ErrorDetail{}) {
+		t.Errorf("missing parent: %+v", orphan)
+	}
 	if err := wrap(&pgconn.PgError{Code: "57014"}); detail(t, err, ErrLimitExceeded, "statement_timeout").Code != "57014" {
 		t.Errorf("timeout: %v", err)
 	}

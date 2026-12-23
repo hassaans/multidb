@@ -245,8 +245,8 @@ func TestStaticTokensAuthenticator(t *testing.T) {
 
 func TestErrorBody(t *testing.T) {
 	for err, want := range map[error]string{
-		&multidb.Error{Kind: multidb.ErrQuota, Message: "full", Code: "MD005", Resource: "records", Max: 5, Used: 0}: `{"error":"multidb: quota exceeded: full","code":"MD005","resource":"records","max":5,"used":0}`,
-		&multidb.Error{Kind: multidb.ErrUnknownField, Message: "x", Code: "MD001", Field: "x"}:                       `{"error":"multidb: unknown field: x","code":"MD001","field":"x"}`,
+		&multidb.Error{Kind: multidb.ErrQuota, Message: "full", Code: "MD005", Detail: multidb.ErrorDetail{Resource: "records", Max: 5}}: `{"error":"multidb: quota exceeded: full","code":"MD005","resource":"records","max":5,"used":0}`,
+		&multidb.Error{Kind: multidb.ErrUnknownField, Message: "x", Code: "MD001", Detail: multidb.ErrorDetail{Field: "x"}}:              `{"error":"multidb: unknown field: x","code":"MD001","field":"x"}`,
 		fmt.Errorf("boom"): `{"error":"internal error"}`,
 	} {
 		rec := httptest.NewRecorder()

@@ -474,9 +474,9 @@ func writeErr(w http.ResponseWriter, code int, err error) {
 	}{Error: err.Error()}
 	var e *multidb.Error
 	if errors.As(err, &e) {
-		body.Code, body.Resource, body.Max, body.Field = e.Code, e.Resource, e.Max, e.Field
-		if e.Max > 0 {
-			body.Used = &e.Used
+		body.Code, body.Resource, body.Max, body.Field = e.Code, e.Detail.Resource, e.Detail.Max, e.Detail.Field
+		if e.Detail.Max > 0 {
+			body.Used = &e.Detail.Used
 		}
 	}
 	writeJSON(w, code, body)

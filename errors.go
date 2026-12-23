@@ -29,15 +29,20 @@ type Error struct {
 	Kind    error  // one of the sentinels above
 	Message string // e.g. "unknown field price"
 
-	Code string // SQLSTATE, e.g. "MD004"
+	Code   string // SQLSTATE, e.g. "MD004"
+	Detail ErrorDetail
+}
 
+// ErrorDetail says what an Error is about. What does not apply or is not known is zero.
+type ErrorDetail struct {
 	// Resource is what ran out (ErrLimitExceeded, ErrQuota) or was not found (ErrNotFound).
 	// For the first two Max is the limit. Used is what this call needed for a limit on one
 	// call, and what was in use before it for a limit on a stock: records, bytes, indexes.
-	Resource  string
-	Max, Used int64
+	Resource string `json:"resource,omitempty"`
+	Max      int64  `json:"max,omitempty"`
+	Used     int64  `json:"used,omitempty"`
 
-	Field string // the field concerned, if it is about one
+	Field string `json:"field,omitempty"` // the field concerned, if it is about one
 }
 
 func (e *Error) Error() string { return fmt.Sprintf("%v: %s", e.Kind, e.Message) }
@@ -54,7 +59,7 @@ var sqlstateKinds = map[string]error{
 }
 
 func notFound(resource string) *Error {
-	return &Error{Kind: ErrNotFound, Code: "MD006", Message: resource + " not found", Resource: resource}
+	return &Error{Kind: ErrNotFound, Code: "MD006", Message: resource + " not found", Detail: ErrorDetail{Resource: resource}}
 }
 
 func badSpec(message string) *Error {
@@ -71,30 +76,23 @@ func wrap(err error) error {
 	e := &Error{Code: pgErr.Code}
 	if kind, ok := sqlstateKinds[pgErr.Code]; ok {
 		e.Kind, e.Message = kind, pgErr.Message
-		var d struct {
-			Resource  string
-			Max, Used int64
-			Field     string
-		}
+		var d ErrorDetail
 		if json.Unmarshal([]byte(pgErr.Detail), &d) == nil {
-			e.Resource, e.Max, e.Used, e.Field = d.Resource, d.Max, d.Used, d.Field
+			e.Detail = d
 		}
 		return e
 	}
 	switch pgErr.Code {
 	case "57014": // query_canceled: statement_timeout
-		e.Kind, e.Message, e.Resource = ErrLimitExceeded, "statement timeout", "statement_timeout"
+		e.Kind, e.Message, e.Detail.Resource = ErrLimitExceeded, "statement timeout", "statement_timeout"
 	case "54000": // program_limit_exceeded: a value larger than an index entry can be
-		e.Kind, e.Message, e.Resource = ErrLimitExceeded, "value too long for an indexed field", "indexed_value"
+		e.Kind, e.Message, e.Detail.Resource = ErrLimitExceeded, "value too long for an indexed field", "indexed_value"
 	case "54001", "54011", "54023": // too deeply nested, too many columns or arguments
 		e.Kind, e.Message = ErrBadSpec, "too complex"
 	case "23505": // unique_violation: a name already taken within its parent
 		e.Kind, e.Message = ErrConflict, "duplicate name"
 	case "23503": // foreign_key_violation: the parent is missing or belongs to another tenant
-		e.Kind, e.Message, e.Resource = ErrNotFound, "parent not found", "collection"
-		if strings.Contains(pgErr.ConstraintName, "database_id") {
-			e.Resource = "database"
-		}
+		e.Kind, e.Message = ErrNotFound, "parent not found"
 	case "23514": // check_violation: invalid name, type or reserved name
 		e.Kind, e.Message = ErrBadSpec, "invalid value: "+pgErr.ConstraintName
 	case "42501": // insufficient_privilege: RLS refused the row

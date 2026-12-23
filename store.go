@@ -386,8 +386,8 @@ type Usage struct {
 	Bytes, Records         int64 // from the latest snapshot in the range
 }
 
-// UsageDay is one database's metered activity on one UTC day.
-type UsageDay struct {
+// DailyUsage is one database's metered activity on one UTC day.
+type DailyUsage struct {
 	Day                    time.Time // midnight UTC
 	Reads, Writes, RowsOut int64
 }
@@ -400,7 +400,7 @@ func usageRange(from, to time.Time) (string, string) {
 // UsageDaily returns metered activity for a database per UTC day, from the day of from to the
 // day of to, oldest first. Days without activity are left out. Like Usage it includes this
 // Store's calls up to now.
-func (s *Store) UsageDaily(ctx context.Context, databaseID string, from, to time.Time) ([]UsageDay, error) {
+func (s *Store) UsageDaily(ctx context.Context, databaseID string, from, to time.Time) ([]DailyUsage, error) {
 	if err := s.flushDatabase(ctx, databaseID); err != nil {
 		return nil, err
 	}
@@ -412,7 +412,7 @@ func (s *Store) UsageDaily(ctx context.Context, databaseID string, from, to time
 	if err != nil {
 		return nil, wrap(err)
 	}
-	days, err := pgx.CollectRows(rows, pgx.RowToStructByPos[UsageDay])
+	days, err := pgx.CollectRows(rows, pgx.RowToStructByPos[DailyUsage])
 	return days, wrap(err)
 }
 

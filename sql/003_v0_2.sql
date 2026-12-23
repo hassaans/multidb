@@ -844,7 +844,7 @@ BEGIN
            {{schema}}._refs(r.data->(e->>'name'), (e->>'many')::boolean) t;
     IF used > max_ids THEN
       RAISE EXCEPTION USING ERRCODE = 'MD004', MESSAGE = format('expand would embed %s records on this page, the limit is %s; ask for fewer rows', used, max_ids),
-        DETAIL = {{schema}}._detail('expand_ids', max_ids, used);
+        DETAIL = {{schema}}._detail('expand_targets', max_ids, used);
     END IF;
 
     SELECT array_agg(e->>'name') INTO names FROM jsonb_array_elements(expand) e;

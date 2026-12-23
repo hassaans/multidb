@@ -494,7 +494,7 @@ func TestIndexLimitPerStore(t *testing.T) {
 	mustIndex(t, s.Tenant("t1"), a.Orders, "status")
 	mustIndex(t, s.Tenant("t2"), b.Orders, "status")
 	_, err := s.Tenant("t2").CreateIndex(ctx, b.Orders, "amount")
-	if e := detail(t, err, ErrLimitExceeded, "indexes"); e.Max != 2 || e.Used != 2 {
+	if e := detail(t, err, ErrLimitExceeded, "indexes"); e.Detail.Max != 2 || e.Detail.Used != 2 {
 		t.Errorf("limits: %+v", e)
 	}
 	// Racing tenants cannot overshoot together.

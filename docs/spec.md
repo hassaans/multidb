@@ -135,7 +135,7 @@ that occurs twice is returned once.
 
 A page can embed 500 records in total (`WithMaxExpandIDs`). They are counted before any is
 read, and a record that several rows refer to counts for each of them. More are
-`limit_exceeded` with the resource `expand_ids`: ask for fewer rows.
+`limit_exceeded` with the resource `expand_targets`: ask for fewer rows.
 
 ## Aggregate mode
 
@@ -148,7 +148,8 @@ records. `filter` and `limit` still apply; `sort`, `cursor` and `expand` are ign
 ```
 
 `truncated` is `true` when there are more groups than `limit`; the rest is left out, and there
-is no cursor to fetch it. Which groups are left out is not defined.
+is no cursor to fetch it. Which groups are left out is not defined. `multidb.QueryResult` has the key
+in row mode too, always `false`.
 
 Functions: `count` (`"*"` or a field), `countDistinct`, `sum`, `avg`, `min`, `max`.
 `sum` and `avg` require a `number` field; `min` and `max` do not apply to `boolean`, `json` and
@@ -258,8 +259,10 @@ wait for one row.
 - `Store.Usage` returns the sum over a range of days, `Store.UsageDaily` one entry per day that
   had activity.
 - A failed flush keeps its numbers for the next one and is reported to
-  `WithUsageFlushErrorHandler`. While nothing at all can be written, the next attempts come
-  after 3, 12, 60 and then every 360 intervals, but at least every 30 minutes. A process that is
+  `WithUsageFlushErrorHandler`. While nothing at all can be written, the background flush backs
+  off so that a database that suspends when idle can do so: it tries again after 15 s, 1 min,
+  5 min and then every 30 min (3, 12, 60 and 360 intervals, 30 min at most), and every 5 s
+  again after a success. A process that is
   killed, or whose last flush in `Close` fails, loses what it had not written.
 - Where processes are frozen between requests (AWS Lambda), call `FlushUsage` before
   returning, or set the interval to 0 to record inside each call as v0.1 did.
@@ -288,7 +291,7 @@ Any other error passes through unchanged.
 ### Error fields
 
 SQL callers find a JSON object in the error's `DETAIL` (`error.details` in supabase-js), Go
-callers the same values in `multidb.Error`, next to `Code`, the SQLSTATE:
+callers the same values in `multidb.Error.Detail`, next to `Error.Code`, the SQLSTATE:
 
 ```json
 { "resource": "bytes", "max": 5242880, "used": 5242011 }
@@ -301,13 +304,17 @@ callers the same values in `multidb.Error`, next to `Code`, the SQLSTATE:
 | `record_bytes` | `limit_exceeded` | `max_record_bytes` | Size of the refused record |
 | `rows` | `limit_exceeded` | Highest `limit` | The `limit` asked for |
 | `groups` | `limit_exceeded` | Highest number of groups | More than `max`; not the full number |
-| `expand_ids` | `limit_exceeded` | Highest number of embedded records | Number on this page |
+| `expand_targets` | `limit_exceeded` | Highest number of embedded records | Number on this page |
 | `response_bytes` | `limit_exceeded` | Largest answer | More than `max`; not the full size |
 | `statement_timeout`, `indexed_value` | `limit_exceeded`, only from Go | — | — |
 | `database`, `collection`, `field`, `record`, `relation_target`, `index` | `not_found` | — | — |
 
 `field` names the field concerned, for example with `unknown_field` and `type_mismatch`. What
 does not apply is left out (Go: zero).
+
+`Code` is the SQLSTATE Postgres raised, so a statement timeout has `57014`, a value too long for
+its index `54000` and a missing parent `23503`, not `MD004` or `MD006`. Match errors by their Go
+sentinel, or list these codes too. `23503` has no resource: it does not say which parent is gone.
 
 ## Limits and settings
 

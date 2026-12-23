@@ -87,7 +87,7 @@ func (t *Tenant) CreateIndex(ctx context.Context, collectionID uuid.UUID, fieldN
 func (s *Store) createIndex(ctx context.Context, f indexedField) (Index, error) {
 	expr, ok := s.indexExpr(f)
 	if !ok {
-		return Index{}, &Error{Kind: ErrTypeMismatch, Code: "MD003", Field: f.name,
+		return Index{}, &Error{Kind: ErrTypeMismatch, Code: "MD003", Detail: ErrorDetail{Field: f.name},
 			Message: fmt.Sprintf("cannot index %s field %s", f.typ, f.name)}
 	}
 	var created time.Time
@@ -108,7 +108,7 @@ func (s *Store) createIndex(ctx context.Context, f indexedField) (Index, error) 
 				err = conn.QueryRow(ctx, fmt.Sprintf(`UPDATE %s SET ready = true WHERE field_id = $1 RETURNING created_at`,
 					s.fn("field_indexes")), f.id).Scan(&created)
 				if errors.Is(err, pgx.ErrNoRows) {
-					err = &Error{Kind: ErrNotFound, Code: "MD006", Resource: "field", Field: f.name,
+					err = &Error{Kind: ErrNotFound, Code: "MD006", Detail: ErrorDetail{Resource: "field", Field: f.name},
 						Message: "field " + f.name + " was deleted while its index was being built"}
 				}
 			}
@@ -134,7 +134,7 @@ func (t *Tenant) DropIndex(ctx context.Context, collectionID uuid.UUID, fieldNam
 		return err
 	}
 	if !indexed {
-		return &Error{Kind: ErrNotFound, Code: "MD006", Resource: "index", Field: f.name, Message: "field " + f.name + " is not indexed"}
+		return &Error{Kind: ErrNotFound, Code: "MD006", Detail: ErrorDetail{Resource: "index", Field: f.name}, Message: "field " + f.name + " is not indexed"}
 	}
 	return t.s.dropIndex(ctx, f)
 }
@@ -180,7 +180,7 @@ func (t *Tenant) lookupIndex(ctx context.Context, collectionID uuid.UUID, name s
 			  FROM %s f WHERE f.collection_id = $1 AND f.name = $2`, t.s.fn("field_indexes"), t.s.fn("fields")),
 			collectionID, name).Scan(&f.id, &f.typ, &indexed)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return &Error{Kind: ErrUnknownField, Code: "MD001", Field: name, Message: "unknown field " + name}
+			return &Error{Kind: ErrUnknownField, Code: "MD001", Detail: ErrorDetail{Field: name}, Message: "unknown field " + name}
 		}
 		return err
 	})
@@ -274,7 +274,7 @@ func (s *Store) registerIndex(ctx context.Context, conn *pgx.Conn, f indexedFiel
 			return err
 		}
 		if ct.RowsAffected() == 0 {
-			return &Error{Kind: ErrNotFound, Code: "MD006", Resource: "field", Field: f.name,
+			return &Error{Kind: ErrNotFound, Code: "MD006", Detail: ErrorDetail{Resource: "field", Field: f.name},
 				Message: "field " + f.name + " changed while its index was requested"}
 		}
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, lockKey(s.schema+" indexes")); err != nil {
@@ -295,7 +295,7 @@ func (s *Store) registerIndex(ctx context.Context, conn *pgx.Conn, f indexedFiel
 			per       string
 		}{{own, s.maxIndexes, "tenant"}, {all, s.maxTotalIndexes, "installation"}} {
 			if limit.used >= limit.max {
-				return &Error{Kind: ErrLimitExceeded, Code: "MD004", Resource: "indexes", Max: int64(limit.max), Used: int64(limit.used),
+				return &Error{Kind: ErrLimitExceeded, Code: "MD004", Detail: ErrorDetail{Resource: "indexes", Max: int64(limit.max), Used: int64(limit.used)},
 					Message: fmt.Sprintf("at most %d indexes per %s", limit.max, limit.per)}
 			}
 		}
@@ -319,7 +319,7 @@ func (s *Store) buildIndex(ctx context.Context, conn *pgx.Conn, f indexedField, 
 			return err
 		}
 	}
-	misfit := &Error{Kind: ErrTypeMismatch, Code: "MD003", Field: f.name, Message: fmt.Sprintf("records hold values of %s that are not a fixed %s", f.name, f.typ)}
+	misfit := &Error{Kind: ErrTypeMismatch, Code: "MD003", Detail: ErrorDetail{Field: f.name}, Message: fmt.Sprintf("records hold values of %s that are not a fixed %s", f.name, f.typ)}
 	if f.typ == TypeDate || f.typ == TypeDatetime {
 		var relative bool
 		if err := conn.QueryRow(ctx, fmt.Sprintf(`
@@ -424,7 +424,7 @@ func (t *Tenant) withoutIndex(ctx context.Context, fn func(pgx.Tx) error) (dropp
 			return dropped, err
 		}
 		if attempt == 3 {
-			return dropped, &Error{Kind: ErrConflict, Code: "MD007", Field: f.name, Message: f.Error() + " again as fast as its index is dropped"}
+			return dropped, &Error{Kind: ErrConflict, Code: "MD007", Detail: ErrorDetail{Field: f.name}, Message: f.Error() + " again as fast as its index is dropped"}
 		}
 		if err := t.s.dropIndex(ctx, f); err != nil {
 			return dropped, err

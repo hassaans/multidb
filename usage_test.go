@@ -230,7 +230,7 @@ func TestUsageDaily(t *testing.T) {
 		sd.Database, today.Format(time.DateOnly)); err != nil {
 		t.Fatal(err)
 	}
-	want := []UsageDay{{Day: today.AddDate(0, 0, -1), Reads: 1, Writes: 2, RowsOut: 3}, {Day: today, Reads: 1, Writes: 5, RowsOut: 3}}
+	want := []DailyUsage{{Day: today.AddDate(0, 0, -1), Reads: 1, Writes: 2, RowsOut: 3}, {Day: today, Reads: 1, Writes: 5, RowsOut: 3}}
 	// The range is whole UTC days, whatever time and zone its ends are given in.
 	for _, zone := range []*time.Location{time.UTC, time.FixedZone("east", 14*3600), time.FixedZone("west", -12*3600)} {
 		got, err := s.UsageDaily(ctx, sd.Database.String(), now.AddDate(0, 0, -1).In(zone), now.In(zone))
@@ -355,4 +355,68 @@ func TestUsageFinalFlushIsNotHeldUpByOneTenant(t *testing.T) {
 			t.Errorf("tenant %d lost its counts: %+v", i+1, u)
 		}
 	}
+}
+
+// Every attempt wakes a database that suspends when idle, so an outage must not mean one
+// every few seconds.
+func TestUsageFlushBackoff(t *testing.T) {
+	for i, want := range []time.Duration{5 * time.Second, 15 * time.Second, time.Minute, 5 * time.Minute, 30 * time.Minute, 30 * time.Minute, 30 * time.Minute} {
+		if got := flushDelay(5*time.Second, i); got != want {
+			t.Errorf("after %d failures: want %v, got %v", i, want, got)
+		}
+	}
+	if got := flushDelay(time.Minute, 9); got != 30*time.Minute {
+		t.Errorf("the cap holds for other intervals: %v", got)
+	}
+	if got := flushDelay(time.Hour, 3); got != time.Hour {
+		t.Errorf("never more often than the interval asked for: %v", got)
+	}
+}
+
+func TestUsageFlushBackoffEndsWithSuccess(t *testing.T) {
+	admin := testStore(t)
+	sd := seed(t, admin.Tenant("t1"))
+	ctx := context.Background()
+	if err := admin.FlushUsage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	failed := make(chan error, 100)
+	s, err := Open(ctx, pgtest.AppDSN(t), WithSchema(admin.schema), WithUsageFlushInterval(50*time.Millisecond),
+		WithUsageFlushErrorHandler(func(err error) { failed <- err }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	query := func() {
+		t.Helper()
+		if _, err := s.Tenant("t1").Query(ctx, QuerySpec{Collection: sd.Orders.String()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reads := stored(t, admin, sd.Database).Reads
+	wait := func(want int64, within time.Duration) {
+		t.Helper()
+		for end := time.Now().Add(within); stored(t, admin, sd.Database).Reads != want; time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatalf("not stored within %v", within)
+			}
+		}
+	}
+	rename := func(from, to string) {
+		t.Helper()
+		if _, err := admin.admin.Exec(ctx, fmt.Sprintf(`ALTER TABLE %s RENAME TO %s`, admin.fn(from), admin.ident(to))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rename("usage_daily", "usage_away")
+	query()
+	for range 2 {
+		if err := <-failed; err == nil {
+			t.Fatal("a failed flush without an error")
+		}
+	}
+	rename("usage_away", "usage_daily")
+	wait(reads+1, 10*time.Second) // kept through the outage; the third attempt comes after 12 intervals
+	query()
+	wait(reads+2, 2*time.Second) // had the back-off gone on, this would take 60 intervals, 3 s
 }

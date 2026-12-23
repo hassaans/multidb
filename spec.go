@@ -62,7 +62,7 @@ type QueryResult struct {
 	Rows   []json.RawMessage `json:"rows"`
 	Cursor *string           `json:"cursor"` // nil when there is no next page
 	// Truncated reports that an aggregate has more groups than Limit; the rest was left out.
-	Truncated bool `json:"truncated,omitempty"`
+	Truncated bool `json:"truncated"`
 	Stats     struct {
 		Ms float64 `json:"ms"`
 	} `json:"stats"`

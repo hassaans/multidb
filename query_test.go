@@ -287,3 +287,11 @@ func TestPagesAreNotCompiled(t *testing.T) {
 		}
 	}
 }
+
+// Clients can rely on "truncated" being there, for rows as for groups.
+func TestResultAlwaysSaysTruncated(t *testing.T) {
+	body, err := json.Marshal(QueryResult{})
+	if err != nil || !strings.Contains(string(body), `"truncated":false`) {
+		t.Errorf("%s %v", body, err)
+	}
+}

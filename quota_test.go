@@ -437,7 +437,7 @@ func TestQuotaCountsUncompressedBytes(t *testing.T) {
 	setQuota(t, s, "t1", sd.Database, `{"max_bytes": 5242880}`)
 	big := raw(`{"status":"` + strings.Repeat("a", 6<<20) + `"}`)
 	err := tn.Update(ctx, sd.Orders, sd.Order[0], big)
-	if e := detail(t, err, ErrQuota, "bytes"); e.Max != 5<<20 || e.Used != recount(t, s, sd.Database).Bytes {
+	if e := detail(t, err, ErrQuota, "bytes"); e.Detail.Max != 5<<20 || e.Detail.Used != recount(t, s, sd.Database).Bytes {
 		t.Errorf("update: %+v", e)
 	}
 	_, err = tn.Insert(ctx, sd.Orders, []json.RawMessage{big})
@@ -458,7 +458,7 @@ func TestMaxRecordBytes(t *testing.T) {
 		t.Fatalf("exactly the limit: %v", err)
 	}
 	_, err = tn.Insert(ctx, sd.Orders, []json.RawMessage{raw(`{"status":"ok"}`), raw(`{"status":"` + pad(limit-13) + `"}`)})
-	if e := detail(t, err, ErrLimitExceeded, "record_bytes"); e.Max != limit || e.Used != limit+1 {
+	if e := detail(t, err, ErrLimitExceeded, "record_bytes"); e.Detail.Max != limit || e.Detail.Used != limit+1 {
 		t.Errorf("one byte more: %+v", e)
 	}
 	// The record counts after the merge, however small the patch is.

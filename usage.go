@@ -18,11 +18,15 @@ const (
 	flushWorkers = 4                // tenants flushed at once
 )
 
-// flushBackoff is how many intervals pass before the next flush after 0, 1, 2… flushes in a
-// row that stored nothing.
-var flushBackoff = []time.Duration{1, 3, 12, 60, 360}
-
 const maxFlushBackoff = 30 * time.Minute
+
+// flushDelay is the time to the next flush after this many flushes in a row that failed and
+// stored nothing: 5s, 15s, 1m, 5m, 30m for the default interval. Every attempt wakes a
+// database that suspends when idle.
+func flushDelay(interval time.Duration, failures int) time.Duration {
+	steps := [...]time.Duration{1, 3, 12, 60, 360}
+	return min(interval*steps[min(failures, len(steps)-1)], max(interval, maxFlushBackoff))
+}
 
 // usageKey identifies one row of usage_daily, plus the tenant to write it as.
 type usageKey struct{ tenant, database, day string }
@@ -127,11 +131,11 @@ func (s *Store) flushLoop(stop <-chan struct{}, stopped chan<- struct{}) {
 				s.usage.report(err)
 			}
 			if err != nil && stored == 0 {
-				failures = min(failures+1, len(flushBackoff)-1)
+				failures++
 			} else {
 				failures = 0
 			}
-			timer.Reset(min(s.usage.interval*flushBackoff[failures], max(s.usage.interval, maxFlushBackoff)))
+			timer.Reset(flushDelay(s.usage.interval, failures))
 		}
 	}
 }
