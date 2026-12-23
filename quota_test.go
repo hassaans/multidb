@@ -373,3 +373,44 @@ func TestInsertEmptyBatch(t *testing.T) {
 		t.Fatalf("empty batch: %v %v", ids, err)
 	}
 }
+
+// Renaming and deleting a field rewrite every record. Writers to a limited database lock
+// the database before a record; those rewrites have to do the same or the two deadlock.
+func TestQuotaFieldChangesDoNotDeadlockWriters(t *testing.T) {
+	s := testStore(t, WithMaxConns(8))
+	tn := s.Tenant("t1")
+	sd := seed(t, tn)
+	ctx := context.Background()
+	setQuota(t, s, "t1", sd.Database, `{"max_records": 1000, "max_bytes": 10000000}`)
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := w; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if err := tn.Update(ctx, sd.Orders, sd.Order[i%3], raw(fmt.Sprintf(`{"amount":%d}`, i))); err != nil {
+					t.Errorf("update: %v", err)
+					return
+				}
+			}
+		}(w)
+	}
+	f := fieldByName(t, tn, sd.Orders, "status")
+	for i := 0; i < 60; i++ {
+		if err := tn.UpdateField(ctx, f.ID, FieldSpec{Name: fmt.Sprintf("status_%d", i), Type: TypeText}); err != nil {
+			t.Errorf("rename: %v", err)
+			break
+		}
+	}
+	if err := tn.DeleteField(ctx, f.ID); err != nil {
+		t.Errorf("delete: %v", err)
+	}
+	close(stop)
+	wg.Wait()
+}

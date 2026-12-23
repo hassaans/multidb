@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -554,4 +555,39 @@ func TestIndexInternalsAreTenantSafe(t *testing.T) {
 		t.Errorf("no admin DSN: want ErrForbidden, got %v", err)
 	}
 	wantPhysical(t, s, 1, "at the end")
+}
+
+// A build that is cut off (deadline, crash) must not wedge the field: the index is not
+// used, and asking again completes it.
+func TestIndexInterruptedBuild(t *testing.T) {
+	s := testStore(t)
+	tn := s.Tenant("t1")
+	sd := seed(t, tn)
+	ctx := context.Background()
+
+	// CREATE INDEX CONCURRENTLY waits for this transaction because it wrote to records.
+	blocker, err := s.admin.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Rollback(ctx)
+	if _, err := blocker.Exec(ctx, fmt.Sprintf(`UPDATE %s SET updated_at = now()`, s.fn("records"))); err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	if ix, err := tn.CreateIndex(short, sd.Orders, "amount"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want the deadline, got %+v %v", ix, err)
+	}
+	if list, err := tn.ListIndexes(ctx, sd.Orders); err != nil || len(list) != 1 || list[0].Ready {
+		t.Fatalf("want one index that is not ready: %+v %v", list, err)
+	}
+	if n := count(t, tn, QuerySpec{Collection: sd.Orders.String(), Filter: Eq("amount", 120)}); n != 1 {
+		t.Fatalf("query next to an unfinished index: %d", n)
+	}
+	if err := blocker.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mustIndex(t, tn, sd.Orders, "amount")
+	wantPhysical(t, s, 1, "after the second attempt")
 }

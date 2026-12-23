@@ -328,6 +328,9 @@ func (t *Tenant) UpdateField(ctx context.Context, id uuid.UUID, f FieldSpec) err
 		f.Options = json.RawMessage(`{}`)
 	}
 	return t.withoutIndex(ctx, func(tx pgx.Tx) error {
+		if err := t.lockQuotaOf(ctx, tx, id); err != nil {
+			return err
+		}
 		old := indexedField{id: id, tenant: t.id}
 		err := tx.QueryRow(ctx, fmt.Sprintf(`SELECT name, type, collection_id FROM %s WHERE id = $1`, t.s.fn("fields")), id).
 			Scan(&old.name, &old.typ, &old.collection)
@@ -357,9 +360,21 @@ func (t *Tenant) UpdateField(ctx context.Context, id uuid.UUID, f FieldSpec) err
 	})
 }
 
+// lockQuotaOf takes the database lock that writers to a limited database take. Changes that
+// rewrite records need it before the first record, or they deadlock with those writers.
+func (t *Tenant) lockQuotaOf(ctx context.Context, tx pgx.Tx, fieldID uuid.UUID) error {
+	_, err := tx.Exec(ctx, fmt.Sprintf(`
+		SELECT %s(c.database_id) FROM %s f JOIN %s c ON c.id = f.collection_id WHERE f.id = $1`,
+		t.s.fn("_lock_quota"), t.s.fn("fields"), t.s.fn("collections")), fieldID)
+	return err
+}
+
 // DeleteField removes the field and strips its key from every record in the collection.
 func (t *Tenant) DeleteField(ctx context.Context, id uuid.UUID) error {
 	return t.withoutIndex(ctx, func(tx pgx.Tx) error {
+		if err := t.lockQuotaOf(ctx, tx, id); err != nil {
+			return err
+		}
 		f := indexedField{id: id, tenant: t.id}
 		// FOR UPDATE keeps CreateIndex from registering an index between the check and the
 		// delete. The index has to go first: a leftover one would refuse the values of a
