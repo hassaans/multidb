@@ -346,10 +346,10 @@ func (t *Tenant) AddField(ctx context.Context, collectionID uuid.UUID, f FieldSp
 // validation when they are written again.
 //
 // The field's index is rebuilt under the new name or type before UpdateField returns, so give
-// ctx the time CreateIndex needs. After a retype to a type that cannot be indexed, or that the
-// stored values do not fit, the field has no index. If the rebuild fails for another reason
-// the error says so, and the field itself has been updated. If ctx ends before the change, the
-// field is as it was but may have lost its index.
+// ctx the time CreateIndex needs. If that fails, the field has been updated but has no index,
+// and the error is ErrIndexRebuild together with the cause: ErrTypeMismatch when the new type
+// cannot be indexed or the stored values do not fit it. If ctx ends before the change, the field
+// is as it was but may have lost its index.
 func (t *Tenant) UpdateField(ctx context.Context, id uuid.UUID, f FieldSpec) error {
 	var options *string
 	if f.Options != nil {
@@ -390,10 +390,10 @@ func (t *Tenant) UpdateField(ctx context.Context, id uuid.UUID, f FieldSpec) err
 		return err
 	}
 	_, err = t.s.createIndex(ctx, indexedField{id: id, tenant: t.id, collection: collection, name: f.Name, typ: f.Type})
-	if err == nil || errors.Is(err, ErrTypeMismatch) || errors.Is(err, ErrNotFound) { // not found: changed again since
+	if err == nil || errors.Is(err, ErrNotFound) { // not found: changed again since
 		return nil
 	}
-	return fmt.Errorf("multidb: the field was updated, but its index could not be rebuilt: %w", err)
+	return fmt.Errorf("%w, the field itself was updated: %w", ErrIndexRebuild, err)
 }
 
 // lockField reads a field for a change. It locks the collection first, exclusively: whoever

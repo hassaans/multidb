@@ -201,6 +201,40 @@ func bulk(t *testing.T, s *Store, tn *Tenant) uuid.UUID {
 	return col.ID
 }
 
+// Targets are fetched by id. The planner takes each list of ids for a long one, and used to
+// read all of the tenant's records for every row of the page instead.
+func TestExpandFetchesTargetsByID(t *testing.T) {
+	s := testStore(t)
+	tn := s.Tenant("t1")
+	col := bulk(t, s, tn)
+	ctx := context.Background()
+	for _, f := range []FieldSpec{{Name: "one", Type: TypeRelation}, {Name: "many", Type: TypeRelationMany}} {
+		if _, err := tn.AddField(ctx, col, f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := tn.Query(ctx, QuerySpec{Collection: col.String(), Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := decode(t, res.Rows[0])["id"]
+	if _, err := tn.Insert(ctx, col, []json.RawMessage{raw(fmt.Sprintf(`{"email":"hub","one":%q,"many":[%q]}`, id, id))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.admin.Exec(ctx, "ANALYZE "+s.fn("records")); err != nil {
+		t.Fatal(err)
+	}
+	plan := plans(t, s, "t1", QuerySpec{Collection: col.String(), Sort: []Sort{{Field: "created_at", Dir: "desc"}}, Limit: 1, Expand: []string{"one", "many"}})
+	if n := strings.Count(plan, "using records_pkey"); n < 2 { // measuring and embedding
+		t.Errorf("targets are fetched by id in %d statements", n)
+	}
+	for _, scan := range []string{"Seq Scan on records", "using records_tenant_idx", "Bitmap Heap Scan on records"} {
+		if strings.Contains(plan, scan) {
+			t.Errorf("expand reads more than its targets: %s", scan)
+		}
+	}
+}
+
 // Row Level Security keeps Postgres from using these indexes for a tenant's filter
 // directly, so this pins that both filters and sorts really reach them, and that an
 // index never changes an answer.
@@ -373,16 +407,19 @@ func TestIndexFollowsSchemaChanges(t *testing.T) {
 	wantPhysical(t, s, 2, "after deleting the field")
 
 	// Text that is not a number cannot be indexed as one. The retype stands, without an index.
-	if err := update("amount", FieldSpec{Name: "amount", Type: TypeNumber}); err != nil {
-		t.Fatal(err)
+	if err := update("amount", FieldSpec{Name: "amount", Type: TypeNumber}); !errors.Is(err, ErrIndexRebuild) || !errors.Is(err, ErrTypeMismatch) {
+		t.Fatalf("retype to a type the values do not fit: want ErrIndexRebuild and ErrTypeMismatch, got %v", err)
+	}
+	if f := fieldByName(t, tn, sd.Orders, "amount"); f.Type != TypeNumber {
+		t.Fatalf("the retype did not stand: %+v", f)
 	}
 	wantPhysical(t, s, 1, "after a retype the values do not fit")
 	if err := update("customer", FieldSpec{Name: "customer", Type: TypeRelation}); err != nil {
 		t.Fatal(err)
 	}
 	mustIndex(t, tn, sd.Orders, "customer")
-	if err := update("customer", FieldSpec{Name: "customer", Type: TypeJSON}); err != nil {
-		t.Fatal(err)
+	if err := update("customer", FieldSpec{Name: "customer", Type: TypeJSON}); !errors.Is(err, ErrIndexRebuild) || !errors.Is(err, ErrTypeMismatch) {
+		t.Fatalf("retype to a type without indexes: want ErrIndexRebuild and ErrTypeMismatch, got %v", err)
 	}
 	wantPhysical(t, s, 1, "after a retype to json")
 
@@ -531,6 +568,47 @@ func TestIndexSurvivesRefusedRename(t *testing.T) {
 	wantPhysical(t, s, 1, "after the refused rename")
 	if list, err := tn.ListIndexes(context.Background(), sd.Orders); err != nil || len(list) != 1 || list[0].Field != "status" || !list[0].Ready {
 		t.Errorf("registry: %+v %v", list, err)
+	}
+}
+
+// A caller can tell "the field was changed, its index is gone" from "nothing was changed"
+// without reading the message.
+func TestIndexRebuildFailureIsTyped(t *testing.T) {
+	s := testStore(t)
+	tn := s.Tenant("t1")
+	sd := seed(t, tn)
+	ctx := context.Background()
+	mustIndex(t, tn, sd.Orders, "status")
+	mustIndex(t, tn, sd.Orders, "amount")
+
+	// Another process with a lower cap: the slot the drop frees does not bring it below one.
+	low, err := Open(ctx, pgtest.AppDSN(t), WithSchema(s.schema), WithAdminDSN(pgtest.AdminDSN(t)), WithMaxIndexes(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer low.Close()
+	id := fieldByName(t, tn, sd.Orders, "status").ID
+	err = low.Tenant("t1").UpdateField(ctx, id, FieldSpec{Name: "state", Type: TypeText})
+	if !errors.Is(err, ErrIndexRebuild) {
+		t.Fatalf("want ErrIndexRebuild, got %v", err)
+	}
+	if e := detail(t, err, ErrLimitExceeded, "indexes"); e.Detail.Max != 1 { // the cause is still there
+		t.Errorf("cause: %+v", e)
+	}
+	if n := count(t, tn, QuerySpec{Collection: sd.Orders.String(), Filter: Eq("state", "open")}); n != 2 {
+		t.Errorf("the rename did not stand: %d rows", n)
+	}
+	wantPhysical(t, s, 1, "after the failed rebuild")
+	if ix, err := tn.CreateIndex(ctx, sd.Orders, "state"); err != nil || !ix.Ready {
+		t.Errorf("building it again: %+v %v", ix, err)
+	}
+
+	// A refused change is not a failed rebuild, and neither is one without an index to rebuild.
+	if err := tn.UpdateField(ctx, id, FieldSpec{Name: "amount", Type: TypeText}); !errors.Is(err, ErrConflict) || errors.Is(err, ErrIndexRebuild) {
+		t.Errorf("refused change: %v", err)
+	}
+	if err := low.Tenant("t1").UpdateField(ctx, fieldByName(t, tn, sd.Orders, "paid").ID, FieldSpec{Name: "settled", Type: TypeJSON}); err != nil {
+		t.Errorf("a field without an index: %v", err)
 	}
 }
 

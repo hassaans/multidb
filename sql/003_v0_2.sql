@@ -783,29 +783,11 @@ BEGIN
     DETAIL = {{schema}}._detail('response_bytes', max_bytes, used);
 END $$;
 
--- Runs a query that yields one jsonb value per row and collects up to `lim` of them into an
--- array, whose length as text is `bytes`. `more` tells whether there was another. Rows are
--- produced one at a time and it stops at the one that exceeds max_bytes, so an answer that
--- is too large costs no more than one that is not.
-CREATE OR REPLACE FUNCTION {{schema}}._collect(q text, params jsonb, ids uuid[], lim int, max_bytes bigint,
-  OUT items jsonb, OUT n int, OUT more boolean, OUT bytes bigint)
-LANGUAGE plpgsql STABLE AS $$
-DECLARE c refcursor; item jsonb; list jsonb[] := '{}';
-BEGIN
-  n := 0; more := false; bytes := 2;  -- the brackets
-  OPEN c FOR EXECUTE q USING params, ids;
-  LOOP
-    FETCH c INTO item;
-    EXIT WHEN NOT FOUND;
-    IF n = lim THEN more := true; EXIT; END IF;
-    n := n + 1;
-    bytes := bytes + octet_length(item::text) + CASE WHEN n > 1 THEN 2 ELSE 0 END;
-    IF bytes > max_bytes THEN PERFORM {{schema}}._too_large(max_bytes, bytes); END IF;
-    list := array_append(list, item);
-  END LOOP;
-  CLOSE c;
-  items := to_jsonb(list);
-END $$;
+-- Drafts of this file had two helpers that ran SQL passed to them. Everyone who can reach
+-- query() can call what it calls, over PostgREST with any argument, so that gave each user all
+-- tenants' records. No function here may take SQL: query() builds and runs its own.
+DROP FUNCTION IF EXISTS {{schema}}._collect(text, jsonb, uuid[], int, bigint);
+DROP FUNCTION IF EXISTS {{schema}}._page(text, jsonb, uuid[], int, jsonb, bigint, bigint);
 
 -- The record ids in a relation (many = false) or relation_many value, each once, with the
 -- position it first appears at. What is not an id is skipped.
@@ -818,67 +800,6 @@ LANGUAGE sql IMMUTABLE AS $$
                                           ELSE '[]'::jsonb END) WITH ORDINALITY AS t(v, pos)) u
    WHERE u.id IS NOT NULL GROUP BY u.id
 $$;
-
--- One page of records. `q` selects (id, sort key) in order, one row more than the page has.
--- expand is an array of {"name", "many", "any", "target"}: the relation fields to embed, and
--- the collection their targets must be in unless "any".
---
--- An expanded page can be thousands of times larger than the records on it, so its targets
--- are counted before one of them is read, then measured before one of them is copied.
--- STABLE, so that all of these steps see the same snapshot. Without JIT, because the planner
--- overrates the cost of the subqueries for expand and would compile every page.
-CREATE OR REPLACE FUNCTION {{schema}}._page(q text, params jsonb, candidates uuid[], lim int, expand jsonb, max_ids bigint, max_bytes bigint,
-  OUT items jsonb, OUT n int, OUT bytes bigint, OUT next_key jsonb)
-LANGUAGE plpgsql STABLE SET jit = off AS $$
-DECLARE hit record; ids uuid[] := '{}'; last_key jsonb; names text[]; used bigint; c refcursor; piece bigint; page record;
-BEGIN
-  FOR hit IN EXECUTE q USING params, candidates LOOP
-    IF cardinality(ids) = lim THEN next_key := last_key; EXIT; END IF;
-    ids := array_append(ids, hit.id);
-    last_key := hit.key;
-  END LOOP;
-
-  IF expand <> '[]'::jsonb THEN
-    SELECT count(*) INTO used
-      FROM unnest(ids) AS p(id) JOIN {{schema}}.records r ON r.id = p.id, jsonb_array_elements(expand) e,
-           {{schema}}._refs(r.data->(e->>'name'), (e->>'many')::boolean) t;
-    IF used > max_ids THEN
-      RAISE EXCEPTION USING ERRCODE = 'MD004', MESSAGE = format('expand would embed %s records on this page, the limit is %s; ask for fewer rows', used, max_ids),
-        DETAIL = {{schema}}._detail('expand_targets', max_ids, used);
-    END IF;
-
-    SELECT array_agg(e->>'name') INTO names FROM jsonb_array_elements(expand) e;
-    used := 0;
-    OPEN c FOR
-      SELECT s.len FROM unnest(ids) AS p(id) JOIN {{schema}}.records r ON r.id = p.id CROSS JOIN LATERAL (
-        SELECT octet_length((r.data - names)::text)
-        UNION ALL
-        SELECT octet_length(x.data::text)
-          FROM jsonb_array_elements(expand) e, {{schema}}._refs(r.data->(e->>'name'), (e->>'many')::boolean) t, {{schema}}.records x
-         WHERE x.id = t.id AND ((e->>'any')::boolean OR x.collection_id = (e->>'target')::uuid)) AS s(len);
-    LOOP
-      FETCH c INTO piece;
-      EXIT WHEN NOT FOUND;
-      used := used + piece;
-      IF used > max_bytes THEN PERFORM {{schema}}._too_large(max_bytes, used); END IF;
-    END LOOP;
-    CLOSE c;
-  END IF;
-
-  page := {{schema}}._collect('SELECT r.data' || CASE WHEN expand = '[]'::jsonb THEN '' ELSE $q$
-        || coalesce((SELECT jsonb_object_agg(e->>'name', CASE WHEN (e->>'many')::boolean
-             THEN (SELECT coalesce(jsonb_agg(x.data || jsonb_build_object('id', x.id) ORDER BY t.pos), '[]')
-                     FROM {{schema}}._refs(r.data->(e->>'name'), true) t JOIN {{schema}}.records x ON x.id = t.id
-                    WHERE (e->>'any')::boolean OR x.collection_id = (e->>'target')::uuid)
-             ELSE (SELECT x.data || jsonb_build_object('id', x.id)
-                     FROM {{schema}}._refs(r.data->(e->>'name'), false) t JOIN {{schema}}.records x ON x.id = t.id
-                    WHERE (e->>'any')::boolean OR x.collection_id = (e->>'target')::uuid) END)
-             FROM jsonb_array_elements($1) e), '{}')$q$ END || $q$
-        || jsonb_build_object('id', r.id, 'created_at', r.created_at, 'updated_at', r.updated_at)
-      FROM (SELECT r.* FROM unnest($2) WITH ORDINALITY AS p(id, pos) JOIN {{schema}}.records r ON r.id = p.id ORDER BY p.pos) r
-    $q$, expand, ids, lim, max_bytes);
-  items := page.items; n := page.n; bytes := page.bytes;
-END $$;
 
 -- ---------------------------------------------------------------------------
 -- query(spec)
@@ -917,8 +838,11 @@ END $$;
 -- As in 002, plus: a direction per sort column, sorting by created_at and updated_at, cursors
 -- that carry their sort, expand confined to the declared target, field indexes for the
 -- filter, limits on the size of the answer, and nothing but MD0xx for a bad spec.
+--
+-- Without JIT, because the planner overrates the cost of the subqueries for expand and would
+-- compile every page.
 CREATE OR REPLACE FUNCTION {{schema}}.query(spec jsonb) RETURNS jsonb
-LANGUAGE plpgsql SECURITY INVOKER AS $$
+LANGUAGE plpgsql SECURITY INVOKER SET jit = off AS $$
 DECLARE
   cid uuid; meta record; fields jsonb;
   params jsonb := '[]'::jsonb; fsql jsonb; where_sql text; ids uuid[];
@@ -931,10 +855,14 @@ DECLARE
   -- One entry per ORDER BY column; the last is always the row id.
   sort_exprs text[] := '{}'; sort_types text[] := '{}'; sort_dirs text[] := '{}'; sort_sig jsonb := '[]'::jsonb;
   order_sql text; key_cols text; key_names text; vexpr text; cur jsonb; cursor_vals jsonb; cursor_sql text := ''; ks_parts text[] := '{}'; eqs text := '';
-  e text; expand jsonb := '[]'::jsonb;
+  e text; expand jsonb := '[]'::jsonb; expand_names text[] := '{}';
   group_items text[]; agg_items jsonb; g text; aname text; aspec jsonb; afn text; afield text;
   group_exprs text[] := '{}'; sel_pairs text[] := '{}'; group_count bigint;
-  page record; answer jsonb; used bigint; t0 timestamptz := clock_timestamp();
+  -- The page: its rows, how many there are, their length as a JSON array, and whether there are
+  -- more. With expand also the ids each row refers to, by field, and how many those are.
+  sql text; c refcursor; item jsonb; row_refs jsonb; row_key jsonb; last_key jsonb; piece bigint;
+  items jsonb[] := '{}'; refs jsonb[] := '{}'; n int := 0; bytes bigint := 2; more boolean := false; n_refs bigint := 0;
+  answer jsonb; used bigint; t0 timestamptz := clock_timestamp();
 BEGIN
   IF jsonb_typeof(spec) IS DISTINCT FROM 'object' THEN
     RAISE EXCEPTION USING ERRCODE = 'MD007', MESSAGE = 'the spec must be an object';
@@ -1036,11 +964,10 @@ BEGIN
       END IF;
     END IF;
 
-    page := {{schema}}._collect(
-      format('SELECT to_jsonb(g) FROM (SELECT %s FROM {{schema}}.records r WHERE %s %s LIMIT %s) g', array_to_string(sel_pairs, ', '), where_sql,
-             CASE WHEN group_exprs <> '{}' THEN 'GROUP BY ' || array_to_string(group_exprs, ', ') ELSE '' END, lim + 1),
-      params, ids, lim, max_bytes);
-    answer := jsonb_build_object('cursor', NULL, 'truncated', page.more);
+    -- ".*" makes it the whole row even if a field or an aggregate has the alias for its name.
+    sql := format('SELECT to_jsonb(_md_grp_row.*), NULL::jsonb, NULL::jsonb FROM (SELECT %s FROM {{schema}}.records r WHERE %s %s LIMIT %s) _md_grp_row',
+                  array_to_string(sel_pairs, ', '), where_sql,
+                  CASE WHEN group_exprs <> '{}' THEN 'GROUP BY ' || array_to_string(group_exprs, ', ') ELSE '' END, lim + 1);
 
   ELSE
     -- ===== Row mode =====
@@ -1142,24 +1069,103 @@ BEGIN
       IF ftype NOT IN ('relation', 'relation_many') THEN
         RAISE EXCEPTION USING ERRCODE = 'MD003', MESSAGE = format('%s is not a relation field', e), DETAIL = {{schema}}._detail(NULL, field => e);
       END IF;
+      expand_names := expand_names || e;
       expand := expand || jsonb_build_array(jsonb_build_object('name', e, 'many', ftype = 'relation_many',
         'any', NOT {{schema}}._has_target(fields->e->'options'), 'target', {{schema}}._target(fields->e->'options')));
     END LOOP;
 
-    page := {{schema}}._page(
-      format('SELECT q.id, jsonb_build_array(%s) AS key FROM (SELECT r.id, %s FROM {{schema}}.records r WHERE %s %s ORDER BY %s LIMIT %s) q',
-             key_names, key_cols, where_sql, cursor_sql, order_sql, lim + 1),
-      params, ids, lim, expand, max_expand, max_bytes);
-    answer := jsonb_build_object('cursor', CASE WHEN page.next_key IS NOT NULL THEN translate(encode(convert_to(
-      jsonb_build_object('s', sort_sig, 'k', page.next_key)::text, 'UTF8'), 'base64'), E'\n', '') END);
+    -- One row more than the page has tells whether there is a next one. The fields to expand are
+    -- left out of the row; what they refer to comes separately.
+    sql := format('SELECT q.data - $3 || jsonb_build_object(''id'', q.id, ''created_at'', q.created_at, ''updated_at'', q.updated_at), %s, jsonb_build_array(%s)
+                     FROM (SELECT r.id, r.data, r.created_at, r.updated_at, %s FROM {{schema}}.records r WHERE %s %s ORDER BY %s LIMIT %s) q',
+                  CASE WHEN expand = '[]'::jsonb THEN 'NULL::jsonb' ELSE '(SELECT jsonb_object_agg(x.f->>''name'',
+                    (SELECT coalesce(jsonb_agg(t.id ORDER BY t.pos), ''[]'') FROM {{schema}}._refs(q.data->(x.f->>''name''), (x.f->>''many'')::boolean) t))
+                    FROM jsonb_array_elements($4) AS x(f))' END,
+                  key_names, key_cols, where_sql, cursor_sql, order_sql, lim + 1);
   END IF;
 
+  -- Rows are produced one at a time and it stops at the one that exceeds max_bytes, so an
+  -- answer that is too large costs no more than one that is not. A row, its place in the order
+  -- and the filter it passed come from one statement, so they agree under concurrent writes.
+  OPEN c FOR EXECUTE sql USING params, ids, expand_names, expand;
+  LOOP
+    FETCH c INTO item, row_refs, row_key;
+    EXIT WHEN NOT FOUND;
+    IF n = lim THEN more := true; EXIT; END IF;
+    n := n + 1;
+    bytes := bytes + octet_length(item::text) + CASE WHEN n > 1 THEN 2 ELSE 0 END;
+    IF bytes > max_bytes THEN PERFORM {{schema}}._too_large(max_bytes, bytes); END IF;
+    items := array_append(items, item);
+    last_key := row_key;
+    IF row_refs IS NOT NULL THEN
+      n_refs := n_refs + (SELECT sum(jsonb_array_length(x.ids)) FROM jsonb_each(row_refs) AS x(name, ids));
+      IF n_refs <= max_expand THEN refs := array_append(refs, row_refs); END IF;  -- otherwise only counted
+    END IF;
+  END LOOP;
+  CLOSE c;
+
+  -- A page can be thousands of times larger with its targets than without. So they are counted
+  -- before one of them is read, then measured before one of them is copied.
+  IF expand <> '[]'::jsonb THEN
+    IF n_refs > max_expand THEN
+      RAISE EXCEPTION USING ERRCODE = 'MD004', MESSAGE = format('expand would embed %s records on this page, the limit is %s; ask for fewer rows', n_refs, max_expand),
+        DETAIL = {{schema}}._detail('expand_targets', max_expand, n_refs);
+    END IF;
+
+    -- Each target is fetched by its id, in a subquery of its own. As a join the planner may read
+    -- all of the tenant's records instead, for it takes the lists of ids for long ones. And
+    -- under RLS only a leakproof condition can use an index, which the cast to uuid is not:
+    -- it is done one level out, and OFFSET 0 keeps it there.
+    used := bytes;
+    OPEN c FOR
+      SELECT (SELECT octet_length(r.data::text) FROM {{schema}}.records r
+               WHERE r.id = t.id AND (t.anywhere OR r.collection_id = t.target))
+        FROM (SELECT i.id::uuid AS id, (x.f->>'any')::boolean AS anywhere, (x.f->>'target')::uuid AS target
+                FROM unnest(refs) AS p(ids), jsonb_array_elements(expand) AS x(f), jsonb_array_elements_text(p.ids->(x.f->>'name')) AS i(id)
+              OFFSET 0) t;
+    LOOP
+      FETCH c INTO piece;
+      EXIT WHEN NOT FOUND;
+      used := used + coalesce(piece, 0);  -- null: it does not exist, or is not in the declared collection
+      IF used > max_bytes THEN PERFORM {{schema}}._too_large(max_bytes, used); END IF;
+    END LOOP;
+    CLOSE c;
+
+    -- Counted again as they are embedded: this is the exact size, and a target may have grown.
+    OPEN c FOR
+      SELECT p.item || (SELECT jsonb_object_agg(x.f->>'name', CASE WHEN (x.f->>'many')::boolean THEN coalesce(l.targets, '[]') ELSE l.targets->0 END)
+                          FROM jsonb_array_elements(expand) AS x(f) CROSS JOIN LATERAL (
+                            SELECT jsonb_agg(d.doc ORDER BY d.pos) FILTER (WHERE d.doc IS NOT NULL) AS targets FROM (
+                              SELECT t.pos, (SELECT r.data || jsonb_build_object('id', r.id) FROM {{schema}}.records r
+                                              WHERE r.id = t.id AND (t.anywhere OR r.collection_id = t.target)) AS doc
+                                FROM (SELECT i.id::uuid AS id, i.pos, (x.f->>'any')::boolean AS anywhere, (x.f->>'target')::uuid AS target
+                                        FROM jsonb_array_elements_text(p.ids->(x.f->>'name')) WITH ORDINALITY AS i(id, pos)
+                                      OFFSET 0) t
+                              OFFSET 0) d) l)
+        FROM (SELECT * FROM unnest(items, refs) WITH ORDINALITY AS u(item, ids, pos) ORDER BY u.pos) p;
+    items := '{}'; bytes := 2;
+    LOOP
+      FETCH c INTO item;
+      EXIT WHEN NOT FOUND;
+      bytes := bytes + octet_length(item::text) + CASE WHEN bytes > 2 THEN 2 ELSE 0 END;
+      IF bytes > max_bytes THEN PERFORM {{schema}}._too_large(max_bytes, bytes); END IF;
+      items := array_append(items, item);
+    END LOOP;
+    CLOSE c;
+  END IF;
+
+  IF sort_exprs = '{}' THEN  -- aggregates have no order to continue from
+    answer := jsonb_build_object('cursor', NULL, 'truncated', more);
+  ELSE
+    answer := jsonb_build_object('cursor', CASE WHEN more THEN translate(encode(convert_to(
+      jsonb_build_object('s', sort_sig, 'k', last_key)::text, 'UTF8'), 'base64'), E'\n', '') END);
+  END IF;
   answer := answer || jsonb_build_object('rows', '[]'::jsonb,
     'stats', jsonb_build_object('ms', round(extract(epoch FROM clock_timestamp() - t0) * 1000)));
-  used := octet_length(answer::text) - 2 + page.bytes;
+  used := octet_length(answer::text) - 2 + bytes;
   IF used > max_bytes THEN PERFORM {{schema}}._too_large(max_bytes, used); END IF;
-  PERFORM {{schema}}._bump_usage(meta.database_id, meta.tenant_id, 1, 0, page.n);
-  RETURN answer || jsonb_build_object('rows', page.items);
+  PERFORM {{schema}}._bump_usage(meta.database_id, meta.tenant_id, 1, 0, n);
+  RETURN answer || jsonb_build_object('rows', to_jsonb(items));
 
 -- Values were checked above, so what still fails to cast is in the records: a retyped field
 -- keeps its old values. Postgres' own message would quote them.

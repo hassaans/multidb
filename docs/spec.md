@@ -228,9 +228,10 @@ uses an index when it helps.
   deadline. If that expires, what was built is not used and is removed in the background.
 - `UpdateField` rebuilds the index of a field it renames or retypes before it returns, and
   needs the time `CreateIndex` does. Between the change and the end of the rebuild queries work
-  without it. After a retype to `json` or `relation_many`, or to a type the stored values do not
-  fit, the field has no index. If the rebuild fails for another reason the error says so; the
-  field itself has been changed.
+  without it. If the rebuild fails, the field has been changed but has no index, and the error is
+  `ErrIndexRebuild` (`errors.Is`) as well as its cause. The cause is `ErrTypeMismatch` after a
+  retype to `json` or `relation_many`, or to a type the stored values do not fit. Check for
+  `ErrIndexRebuild` first: the call did what it was asked to.
 - Deleting a field, collection or database drops the indexes below it. Outside the Go API,
   renaming, retyping or deleting an indexed field is refused with `bad_spec`. Deleting its
   collection or database is not.

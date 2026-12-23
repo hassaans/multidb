@@ -52,6 +52,9 @@ WHERE rolname = current_user` must return `false, false`, and
 - The spec is compiled to SQL in PL/pgSQL. Field names are looked up in the collection's
   field map before use and quoted with `format('%L'/'%I')`; values are bound as parameters
   through a single `jsonb` argument. Nothing from the spec is spliced into SQL as text.
+- No function takes SQL as an argument. Tenant roles may execute the internal functions too, since
+  `query()` runs as its caller, and PostgREST offers them all as `rpc()`: each has to be safe with
+  any argument. `TestTenantRolesCanOnlyCallSafeFunctions` holds the complete list.
 - `statement_timeout` is set per transaction by the Go side (`WithStatementTimeout`). For RPC
   callers set it on the role: `ALTER ROLE authenticated SET statement_timeout = '5s'`. A function
   cannot shorten the statement it runs in, so v0.1's `multidb.statement_timeout` does not

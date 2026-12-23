@@ -21,6 +21,10 @@ var (
 	ErrConflict        = errors.New("multidb: conflict")  // duplicate name
 	ErrForbidden       = errors.New("multidb: forbidden") // no tenant, or RLS refused the write
 	ErrNotInstalled    = errors.New("multidb: schema not installed; call Ensure")
+
+	// ErrIndexRebuild means that UpdateField changed the field, but the field has lost its index.
+	// It comes together with the cause, so check for it before the errors above.
+	ErrIndexRebuild = errors.New("multidb: index rebuild failed")
 )
 
 // Error is a refused call: a typed sentinel, a message for people and fields for programs.

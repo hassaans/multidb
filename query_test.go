@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -132,6 +133,91 @@ func TestExpandAndAggregate(t *testing.T) {
 	one, err := tn.Query(ctx, QuerySpec{Collection: sd.Orders.String(), Aggregate: map[string]Aggregate{"n": {Count: "*"}}})
 	if err != nil || len(one.Rows) != 1 || decode(t, one.Rows[0])["n"].(float64) != 3 {
 		t.Fatalf("ungrouped aggregate: %v %s", err, one.Rows)
+	}
+}
+
+// Aggregates are named by the caller and fields by the tenant: no name may collide with one
+// that the generated SQL uses itself.
+func TestAggregateNamesDoNotCollide(t *testing.T) {
+	s := testStore(t)
+	tn := s.Tenant("t1")
+	sd := seed(t, tn)
+	ctx := context.Background()
+	names := []string{"g", "r", "q", "c", "n", "k1", "id", "data", "item", "refs", "key", "_md_grp_row", "records", "to_jsonb", "params", "a b\"'%s"}
+	for _, name := range names {
+		res, err := tn.Query(ctx, QuerySpec{Collection: sd.Orders.String(), Aggregate: map[string]Aggregate{name: {Sum: "amount"}}})
+		if err != nil || len(res.Rows) != 1 {
+			t.Errorf("aggregate %q: %s %v", name, res.Rows, err)
+			continue
+		}
+		var row map[string]float64
+		if err := json.Unmarshal(res.Rows[0], &row); err != nil || len(row) != 1 || row[name] != 500 {
+			t.Errorf("aggregate %q: %s", name, res.Rows[0])
+		}
+	}
+	for _, name := range names[:len(names)-1] {
+		if name == "id" { // reserved
+			continue
+		}
+		if _, err := tn.AddField(ctx, sd.Orders, FieldSpec{Name: name, Type: TypeNumber}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tn.Insert(ctx, sd.Orders, []json.RawMessage{raw(fmt.Sprintf(`{%q:68}`, name))}); err != nil {
+			t.Fatal(err)
+		}
+		spec := QuerySpec{Collection: sd.Orders.String(), Filter: Eq(name, 68), GroupBy: []string{name}}
+		for _, want := range []string{fmt.Sprintf(`{%q: 68}`, name), fmt.Sprintf(`{%q: 68, "total": 1}`, name)} {
+			res, err := tn.Query(ctx, spec)
+			if err != nil || len(res.Rows) != 1 || !reflect.DeepEqual(decode(t, res.Rows[0]), decode(t, raw(want))) {
+				t.Errorf("groupBy %q: %s %v, want %s", name, res.Rows, err, want)
+			}
+			spec.Aggregate = map[string]Aggregate{"total": {Count: "*"}}
+		}
+		res, err := tn.Query(ctx, QuerySpec{Collection: sd.Orders.String(), Filter: Eq(name, 68), Sort: []Sort{{Field: name}}})
+		if err != nil || len(res.Rows) != 1 || decode(t, res.Rows[0])[name] != 68.0 {
+			t.Errorf("rows sorted by %q: %s %v", name, res.Rows, err)
+		}
+	}
+}
+
+// Every row of a page matches the filter, also while records are changing under it.
+func TestPageIsConsistentUnderWrites(t *testing.T) {
+	s := testStore(t)
+	tn := s.Tenant("t1")
+	sd := seed(t, tn)
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		for i := 0; ; i++ {
+			doc := raw(fmt.Sprintf(`{"status":%q}`, []string{"open", "closed"}[i%2]))
+			if err := tn.Update(ctx, sd.Orders, sd.Order[i/2%3], doc); err != nil {
+				if ctx.Err() != nil {
+					err = nil
+				}
+				done <- err
+				return
+			}
+		}
+	}()
+	for i := 0; i < 300; i++ {
+		spec := QuerySpec{Collection: sd.Orders.String(), Filter: Eq("status", "open")}
+		if i%2 == 0 {
+			spec.Expand = []string{"customer"}
+		}
+		res, err := tn.Query(context.Background(), spec)
+		if err != nil {
+			t.Error(err)
+			break
+		}
+		for _, r := range res.Rows {
+			if decode(t, r)["status"] != "open" {
+				t.Errorf("query %d returned a record that does not match: %s", i, r)
+			}
+		}
+	}
+	stop()
+	if err := <-done; err != nil {
+		t.Error(err)
 	}
 }
 
