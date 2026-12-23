@@ -117,3 +117,21 @@ one Codex review per PR.
   `query()` no longer overrides the caller's `statement_timeout`, one round trip for the
   per-transaction settings, `Delete` sends ids as `text[]` with a cast, and SQLSTATEs
   23505/23503/23514/42501 map to `ErrConflict`/`ErrNotFound`/`ErrBadSpec`/`ErrForbidden`.
+
+## v0.2 (issue #3)
+
+One new migration, `sql/003_v0_2.sql`; 001 and 002 are frozen as released in v0.1.0.
+
+- Quotas: `max_records` and `max_bytes` in `databases.settings`, enforced by a trigger under
+  a row lock, so direct table writes are covered. Only growth is refused.
+- Relation targets: checked when a field is defined, when a record is written, and in `expand`.
+- Sort: a direction per field; cursors carry the sort they belong to.
+- Field indexes: `CreateIndex`, `DropIndex`, `ListIndexes`, `PruneIndexes`. Finding: under
+  RLS Postgres never uses an expression index for a tenant's filter, because JSON access and
+  casts are not leakproof (17 ms against 0.02 ms on 100,000 records). One
+  `SECURITY DEFINER` helper looks up candidate ids; see `docs/security.md`.
+- Usage: counted in memory by Go callers, flushed every 5 seconds and on `Close`.
+- CI: Postgres 14 to 17 as service containers, next to the embedded one.
+
+Not done: indexes for `$or`, `$startsWith` and `$contains`, a running quota total instead of
+counting on every write, and quotas per tenant.

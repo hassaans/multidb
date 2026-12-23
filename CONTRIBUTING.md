@@ -16,13 +16,13 @@ make lint   # go vet + golangci-lint (config in .golangci.yml)
 make test   # go test -race ./...
 ```
 
-CI runs both on every pull request.
+CI runs both on every pull request, and the tests on Postgres 14, 15, 16 and 17 as well.
 
 ## Changing the schema
 
-Until 1.0 the two files in `sql/` are edited in place. After 1.0, add `sql/003_….sql` and
-never edit a shipped migration; `Ensure` applies the files in order and records each
-version in `_schema`. Keep every statement idempotent (`IF NOT EXISTS`, `CREATE OR
+Never edit a migration that has been released. Add the next `sql/00N_….sql`; `Ensure` applies
+the files in order and records each version in `_schema`. `upgrade_test.go` checks that an
+upgraded install ends up identical to a fresh one. Keep every statement idempotent (`IF NOT EXISTS`, `CREATE OR
 REPLACE`), because `multidb-sql` output may be applied more than once.
 
 New error conditions get a SQLSTATE in the `MD0xx` range, a sentinel in `errors.go` and a

@@ -64,6 +64,8 @@ func WithSchema(name string) Option { return func(c *config) { c.schema = name }
 
 // WithAdminDSN uses a separate, more privileged connection for Ensure, Snapshot, Usage,
 // SetDatabaseSettings and for building and dropping indexes.
+// Index builds hold session locks, so give it a direct or session-mode connection rather
+// than a transaction-mode pooler.
 func WithAdminDSN(dsn string) Option { return func(c *config) { c.adminDSN = dsn } }
 
 // WithStatementTimeout caps every query (default 5s).
