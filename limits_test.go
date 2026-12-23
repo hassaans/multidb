@@ -125,7 +125,7 @@ func TestExpandIsCapped(t *testing.T) {
 	}
 	spec.Expand = []string{"many", "one"}
 	_, err = tn.Query(ctx, spec) // both fields count
-	detail(t, err, ErrLimitExceeded, "expand_ids")
+	_ = detail(t, err, ErrLimitExceeded, "expand_ids")
 
 	small, err := Open(ctx, pgtest.AppDSN(t), WithSchema(s.schema), WithMaxExpandIDs(10))
 	if err != nil {

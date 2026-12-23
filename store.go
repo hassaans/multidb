@@ -34,13 +34,24 @@ type Store struct {
 	maxLimit  int
 	maxGroups int
 
-	maxIndexes int
-	usage      usageBuffer
+	maxResponseBytes int
+	maxExpandIDs     int
+	maxIndexes       int
+	maxTotalIndexes  int
+	usage            usageBuffer
 
 	// open is held for reading by every tenant call and for writing by Close, which
 	// therefore waits for running calls and flushes their usage too.
 	open   sync.RWMutex
 	closed bool
+
+	// Index builds can take as long as the oldest open transaction, so Close interrupts them
+	// instead. work counts them and their clean-up; adding to it takes open.
+	work      sync.WaitGroup
+	closing   context.Context // ends when Close begins
+	beginStop context.CancelFunc
+	cleaning  context.Context // ends when Close gives up on the clean-up
+	endClean  context.CancelFunc
 }
 
 // Option configures Open.
@@ -54,8 +65,12 @@ type config struct {
 	maxGroups int
 	maxConns  int32
 
-	maxIndexes    int
-	flushInterval time.Duration
+	maxResponseBytes int
+	maxExpandIDs     int
+	maxIndexes       int
+	maxTotalIndexes  int
+	flushInterval    time.Duration
+	onFlushError     func(error)
 }
 
 // WithSchema sets the Postgres schema everything lives in (default "multidb").
@@ -77,6 +92,14 @@ func WithMaxLimit(n int) Option { return func(c *config) { c.maxLimit = n } }
 // WithMaxGroups caps groupBy cardinality (default 10000).
 func WithMaxGroups(n int) Option { return func(c *config) { c.maxGroups = n } }
 
+// WithMaxResponseBytes caps the answer of a query, as JSON, in bytes (default 4 MiB). Postgres
+// stops building an answer as soon as it is larger and the call fails with ErrLimitExceeded.
+func WithMaxResponseBytes(n int) Option { return func(c *config) { c.maxResponseBytes = n } }
+
+// WithMaxExpandIDs caps how many related records one page can embed through expand (default
+// 500). A record that several rows refer to counts for each of them.
+func WithMaxExpandIDs(n int) Option { return func(c *config) { c.maxExpandIDs = n } }
+
 // WithMaxConns sets the pool size (default 4; keep small behind a transaction-mode pooler).
 func WithMaxConns(n int32) Option { return func(c *config) { c.maxConns = n } }
 
@@ -84,17 +107,27 @@ func WithMaxConns(n int32) Option { return func(c *config) { c.maxConns = n } }
 // share one records table, and every index on it adds a little planning time for everyone.
 func WithMaxIndexes(n int) Option { return func(c *config) { c.maxIndexes = n } }
 
+// WithMaxTotalIndexes caps the field indexes of all tenants together (default 1000).
+func WithMaxTotalIndexes(n int) Option { return func(c *config) { c.maxTotalIndexes = n } }
+
 // WithUsageFlushInterval sets how often usage counters accumulated in memory are written
 // to usage_daily (default 5s). Zero records usage inside each call's own transaction
 // instead, as v0.1 did: slower under contention, but nothing is pending when a call
 // returns, which suits processes that are frozen or killed between requests.
 func WithUsageFlushInterval(d time.Duration) Option { return func(c *config) { c.flushInterval = d } }
 
+// WithUsageFlushErrorHandler is told about usage that could not be written, by the flush in the
+// background and by the one in Close. The numbers are kept for the next flush, except after
+// the one in Close. It is called from the flushing goroutine and must not block or call Close.
+func WithUsageFlushErrorHandler(fn func(error)) Option {
+	return func(c *config) { c.onFlushError = fn }
+}
+
 // Open connects to Postgres. Use a transaction-mode pooler DSN (Supavisor :6543, PgBouncer)
 // from Lambda; the pool is configured for the simple protocol so that works.
 func Open(ctx context.Context, dsn string, opts ...Option) (*Store, error) {
 	cfg := config{schema: "multidb", timeout: 5 * time.Second, maxLimit: 1000, maxGroups: 10000, maxConns: 4,
-		maxIndexes: 20, flushInterval: 5 * time.Second}
+		maxResponseBytes: 4 << 20, maxExpandIDs: 500, maxIndexes: 20, maxTotalIndexes: 1000, flushInterval: 5 * time.Second}
 	for _, o := range opts {
 		o(&cfg)
 	}
@@ -113,9 +146,14 @@ func Open(ctx context.Context, dsn string, opts ...Option) (*Store, error) {
 			return nil, err
 		}
 	}
-	return &Store{pool: pool, admin: admin, schema: cfg.schema,
+	s := &Store{pool: pool, admin: admin, schema: cfg.schema,
 		timeout: cfg.timeout, maxLimit: cfg.maxLimit, maxGroups: cfg.maxGroups,
-		maxIndexes: cfg.maxIndexes, usage: usageBuffer{interval: max(cfg.flushInterval, 0)}}, nil
+		maxResponseBytes: cfg.maxResponseBytes, maxExpandIDs: cfg.maxExpandIDs,
+		maxIndexes: cfg.maxIndexes, maxTotalIndexes: cfg.maxTotalIndexes,
+		usage: usageBuffer{interval: max(cfg.flushInterval, 0), onError: cfg.onFlushError}}
+	s.closing, s.beginStop = context.WithCancel(context.Background())
+	s.cleaning, s.endClean = context.WithCancel(context.Background())
+	return s, nil
 }
 
 func newPool(ctx context.Context, dsn string, maxConns int32) (*pgxpool.Pool, error) {
@@ -135,8 +173,10 @@ func newPool(ctx context.Context, dsn string, maxConns int32) (*pgxpool.Pool, er
 
 var errClosed = errors.New("multidb: store is closed")
 
-// Close waits for running calls, stores the usage they accumulated and releases both
-// pools. It gives the final flush ten seconds; call FlushUsage first to see its error.
+// Close waits for running calls, stores the usage they accumulated and releases both pools.
+// It gives the final flush ten seconds and reports its error to WithUsageFlushErrorHandler.
+// Index builds are not waited for: they fail, and what they leave behind is removed now if
+// that takes no more than a moment, else by the next CreateIndex or PruneIndexes.
 func (s *Store) Close() {
 	s.open.Lock()
 	closed := s.closed
@@ -145,10 +185,17 @@ func (s *Store) Close() {
 	if closed {
 		return
 	}
+	s.beginStop()
 	s.usage.stopFlusher()
 	ctx, cancel := context.WithTimeout(context.Background(), flushTimeout)
 	defer cancel()
-	_ = s.FlushUsage(ctx)
+	if err := s.FlushUsage(ctx); err != nil {
+		s.usage.report(err)
+	}
+	timer := time.AfterFunc(closeCleanupTimeout, s.endClean)
+	s.work.Wait()
+	timer.Stop()
+	s.endClean()
 	if s.admin != s.pool {
 		s.admin.Close()
 	}
@@ -183,7 +230,8 @@ func (s *Store) version(ctx context.Context, q interface {
 
 // Ensure creates the schema on a fresh Postgres or upgrades an old one. It is idempotent
 // and safe to call on every cold start: concurrent callers serialise on an advisory lock
-// and the migration body only runs when the installed version is behind.
+// and the migration body only runs when the installed version is behind. A schema restored
+// from a dump without privileges gets its grants back, as with EnsureGrants.
 func (s *Store) Ensure(ctx context.Context) error {
 	migrations, err := loadMigrations()
 	if err != nil {
@@ -204,7 +252,14 @@ func (s *Store) Ensure(ctx context.Context) error {
 	}
 	target := migrations[len(migrations)-1].version
 	if current >= target {
-		return nil
+		lost, err := s.grantsLost(ctx, tx)
+		if err != nil || !lost {
+			return err
+		}
+		if err := s.applyGrants(ctx, tx); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
 	}
 	for _, m := range migrations {
 		if m.version <= current {
@@ -220,6 +275,50 @@ func (s *Store) Ensure(ctx context.Context) error {
 		}
 	}
 	return tx.Commit(ctx)
+}
+
+// EnsureGrants gives the query role and Supabase's `authenticated` the privileges a fresh
+// install gives them, and takes the internal functions away from everyone else. Ensure does
+// this by itself where all privileges are missing, as after `pg_restore --no-privileges`; call
+// EnsureGrants when a role was created later or its privileges were changed. It undoes
+// restrictions of your own, so apply those again afterwards.
+func (s *Store) EnsureGrants(ctx context.Context) error {
+	migrations, err := loadMigrations()
+	if err != nil {
+		return err
+	}
+	return pgx.BeginFunc(ctx, s.admin, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, lockKey(s.schema)); err != nil {
+			return err
+		}
+		current, err := s.version(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if current < migrations[len(migrations)-1].version {
+			return ErrNotInstalled
+		}
+		return s.applyGrants(ctx, tx)
+	})
+}
+
+func (s *Store) applyGrants(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, fmt.Sprintf(`SELECT %s(true)`, s.fn("_apply_grants"))); err != nil {
+		return fmt.Errorf("multidb: grants: %w", err)
+	}
+	return nil
+}
+
+// grantsLost recognises a schema without the privileges the migrations gave it. They always
+// leave an access list on snapshot_usage; a dump without privileges restores it with none.
+// The other sign is a query role that cannot even reach the schema, as when it was created
+// after the restore. Anything less is taken for a decision of the host.
+func (s *Store) grantsLost(ctx context.Context, tx pgx.Tx) (lost bool, err error) {
+	err = tx.QueryRow(ctx, `
+		SELECT coalesce((SELECT p.proacl IS NULL FROM pg_proc p WHERE p.oid = to_regprocedure($1)), false)
+		    OR EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'multidb_app' AND NOT has_schema_privilege(oid, $2, 'USAGE'))`,
+		s.fn("snapshot_usage")+"()", s.schema).Scan(&lost)
+	return lost, err
 }
 
 type migration struct {
@@ -273,7 +372,7 @@ func (s *Store) fn(name string) string {
 	return s.ident(s.schema) + "." + s.ident(name)
 }
 
-// Snapshot records storage bytes and record counts per database for today.
+// Snapshot records bytes and record counts per database for today, a UTC day like all days.
 // Run it nightly from a scheduled Lambda or pg_cron.
 func (s *Store) Snapshot(ctx context.Context) (int, error) {
 	var n int
@@ -287,24 +386,55 @@ type Usage struct {
 	Bytes, Records         int64 // from the latest snapshot in the range
 }
 
-// Usage returns metered activity for a database between from and to (inclusive days). It
+// UsageDay is one database's metered activity on one UTC day.
+type UsageDay struct {
+	Day                    time.Time // midnight UTC
+	Reads, Writes, RowsOut int64
+}
+
+// usageRange turns the ends of a range into the UTC days they fall on.
+func usageRange(from, to time.Time) (string, string) {
+	return from.UTC().Format(time.DateOnly), to.UTC().Format(time.DateOnly)
+}
+
+// UsageDaily returns metered activity for a database per UTC day, from the day of from to the
+// day of to, oldest first. Days without activity are left out. Like Usage it includes this
+// Store's calls up to now.
+func (s *Store) UsageDaily(ctx context.Context, databaseID string, from, to time.Time) ([]UsageDay, error) {
+	if err := s.flushDatabase(ctx, databaseID); err != nil {
+		return nil, err
+	}
+	first, last := usageRange(from, to)
+	rows, err := s.admin.Query(ctx, fmt.Sprintf(`
+		SELECT day, reads, writes, rows_out FROM %s
+		 WHERE database_id = $1 AND day BETWEEN $2::date AND $3::date ORDER BY day`, s.fn("usage_daily")),
+		databaseID, first, last)
+	if err != nil {
+		return nil, wrap(err)
+	}
+	days, err := pgx.CollectRows(rows, pgx.RowToStructByPos[UsageDay])
+	return days, wrap(err)
+}
+
+// Usage returns metered activity for a database between from and to (inclusive UTC days). It
 // includes this Store's calls up to now; other processes' calls appear once they flush.
 func (s *Store) Usage(ctx context.Context, databaseID string, from, to time.Time) (Usage, error) {
 	var u Usage
 	if err := s.flushDatabase(ctx, databaseID); err != nil {
 		return u, err
 	}
+	first, last := usageRange(from, to)
 	err := s.admin.QueryRow(ctx, fmt.Sprintf(`
 		SELECT coalesce(sum(reads),0), coalesce(sum(writes),0), coalesce(sum(rows_out),0)
-		  FROM %s WHERE database_id = $1 AND day BETWEEN $2 AND $3`, s.fn("usage_daily")),
-		databaseID, from, to).Scan(&u.Reads, &u.Writes, &u.RowsOut)
+		  FROM %s WHERE database_id = $1 AND day BETWEEN $2::date AND $3::date`, s.fn("usage_daily")),
+		databaseID, first, last).Scan(&u.Reads, &u.Writes, &u.RowsOut)
 	if err != nil {
 		return u, wrap(err)
 	}
 	err = s.admin.QueryRow(ctx, fmt.Sprintf(`
-		SELECT bytes, records FROM %s WHERE database_id = $1 AND day BETWEEN $2 AND $3
+		SELECT bytes, records FROM %s WHERE database_id = $1 AND day BETWEEN $2::date AND $3::date
 		 ORDER BY day DESC LIMIT 1`, s.fn("usage_snapshot")),
-		databaseID, from, to).Scan(&u.Bytes, &u.Records)
+		databaseID, first, last).Scan(&u.Bytes, &u.Records)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = nil
 	}
@@ -324,7 +454,7 @@ func (s *Store) SetDatabaseSettings(ctx context.Context, tenantID string, databa
 	ct, err := s.admin.Exec(ctx, fmt.Sprintf(`UPDATE %s SET settings = $3 WHERE id = $1 AND tenant_id = $2`, s.fn("databases")),
 		databaseID, tenantID, string(settings))
 	if err == nil && ct.RowsAffected() == 0 {
-		return &Error{Kind: ErrNotFound, Message: "database not found"}
+		return notFound("database")
 	}
 	return wrap(err)
 }

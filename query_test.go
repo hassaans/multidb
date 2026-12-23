@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -256,5 +258,32 @@ func TestMaxLimitOption(t *testing.T) {
 	res, err := tn.Query(ctx, QuerySpec{Collection: sd.Orders.String(), Limit: 2})
 	if err != nil || len(res.Rows) != 2 || res.Cursor == nil {
 		t.Fatalf("limit 2: want 2 rows and a cursor, got %d rows, cursor %v, err %v", len(res.Rows), res.Cursor, err)
+	}
+}
+
+// The planner overrates what expand costs so much that Postgres would compile every page to
+// machine code first, which takes a hundred times longer than reading it.
+func TestPagesAreNotCompiled(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	tn := s.Tenant("t1")
+	sd := seed(t, tn)
+	docs := make([]json.RawMessage, 2000)
+	for i := range docs {
+		docs[i] = raw(fmt.Sprintf(`{"status":"open","customer":%q}`, sd.Customer[0]))
+	}
+	if _, err := tn.Insert(ctx, sd.Orders, docs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.admin.Exec(ctx, `ANALYZE `+s.fn("records")); err != nil {
+		t.Fatal(err)
+	}
+	for what, spec := range map[string]QuerySpec{
+		"page":     {Collection: sd.Orders.String(), Filter: Eq("status", "open"), Limit: 50},
+		"expanded": {Collection: sd.Orders.String(), Expand: []string{"customer"}, Limit: 50},
+	} {
+		if plan := plans(t, s, "t1", spec); strings.Contains(plan, "JIT:") {
+			t.Errorf("%s: compiled:\n%s", what, plan)
+		}
 	}
 }

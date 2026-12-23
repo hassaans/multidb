@@ -12,8 +12,17 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// flushTimeout bounds a background flush and the final one in Close.
-const flushTimeout = 10 * time.Second
+const (
+	flushTimeout = 10 * time.Second // a background flush, and the final one in Close
+	batchTimeout = 5 * time.Second  // one tenant's part of it
+	flushWorkers = 4                // tenants flushed at once
+)
+
+// flushBackoff is how many intervals pass before the next flush after 0, 1, 2… flushes in a
+// row that stored nothing.
+var flushBackoff = []time.Duration{1, 3, 12, 60, 360}
+
+const maxFlushBackoff = 30 * time.Minute
 
 // usageKey identifies one row of usage_daily, plus the tenant to write it as.
 type usageKey struct{ tenant, database, day string }
@@ -31,6 +40,7 @@ type usageDelta struct {
 // other on a usage_daily row.
 type usageBuffer struct {
 	interval time.Duration // 0: the functions record usage themselves
+	onError  func(error)   // may be nil
 
 	mu      sync.Mutex
 	pending map[usageKey]usageDelta
@@ -38,6 +48,12 @@ type usageBuffer struct {
 	stopped chan struct{}
 
 	flushing sync.Mutex // one flush at a time: when FlushUsage returns, nothing is in transit
+}
+
+func (b *usageBuffer) report(err error) {
+	if b.onError != nil {
+		b.onError(err)
+	}
 }
 
 func (b *usageBuffer) mergeLocked(k usageKey, d usageDelta) {
@@ -96,21 +112,31 @@ func (s *Store) addUsage(tenant, delta string) error {
 
 func (s *Store) flushLoop(stop <-chan struct{}, stopped chan<- struct{}) {
 	defer close(stopped)
-	tick := time.NewTicker(s.usage.interval)
-	defer tick.Stop()
+	failures := 0
+	timer := time.NewTimer(s.usage.interval)
+	defer timer.Stop()
 	for {
 		select {
 		case <-stop:
 			return
-		case <-tick.C:
+		case <-timer.C:
 			ctx, cancel := context.WithTimeout(context.Background(), flushTimeout)
-			_ = s.FlushUsage(ctx) // what could not be stored stays pending for the next tick
+			stored, err := s.flushUsage(ctx, "", stop) // what could not be stored stays pending
 			cancel()
+			if err != nil {
+				s.usage.report(err)
+			}
+			if err != nil && stored == 0 {
+				failures = min(failures+1, len(flushBackoff)-1)
+			} else {
+				failures = 0
+			}
+			timer.Reset(min(s.usage.interval*flushBackoff[failures], max(s.usage.interval, maxFlushBackoff)))
 		}
 	}
 }
 
-// stopFlusher ends the background flusher and waits for a flush it may be running.
+// stopFlusher ends the background flusher and waits for the batches it is writing.
 func (b *usageBuffer) stopFlusher() {
 	b.mu.Lock()
 	stop, stopped := b.stop, b.stopped
@@ -125,28 +151,75 @@ func (b *usageBuffer) stopFlusher() {
 // few seconds in the background (WithUsageFlushInterval) and in Close; call it yourself
 // where the process may be frozen or killed between requests, as on Lambda. Usage that
 // cannot be stored is kept for the next flush and reported in the error.
-func (s *Store) FlushUsage(ctx context.Context) error { return s.flushUsage(ctx, "") }
+func (s *Store) FlushUsage(ctx context.Context) error {
+	_, err := s.flushUsage(ctx, "", nil)
+	return err
+}
 
-func (s *Store) flushUsage(ctx context.Context, database string) error {
+// flushUsage writes what is pending for one database, or for all of them, and returns how
+// many tenants it stored. When stop closes it starts no further ones.
+func (s *Store) flushUsage(ctx context.Context, database string, stop <-chan struct{}) (stored int, err error) {
 	s.usage.flushing.Lock()
 	defer s.usage.flushing.Unlock()
-	var errs []error
-	// One transaction per tenant, through the query role and RLS like any other write, so
-	// flushing needs no admin connection.
-	for tenant, deltas := range s.usage.take(database) {
-		body, err := json.Marshal(deltas)
-		if err == nil {
-			err = s.Tenant(tenant).transact(ctx, func(tx pgx.Tx) error {
-				_, err := tx.Exec(ctx, fmt.Sprintf(`SELECT %s($1)`, s.fn("_flush_usage")), string(body))
-				return err
-			})
-		}
-		if err != nil {
-			s.usage.putBack(tenant, deltas)
-			errs = append(errs, fmt.Errorf("multidb: flush usage: %w", err))
-		}
+	type batch struct {
+		tenant string
+		deltas []usageDelta
 	}
-	return errors.Join(errs...)
+	pending := s.usage.take(database)
+	batches := make(chan batch, len(pending))
+	for tenant, deltas := range pending {
+		batches <- batch{tenant, deltas}
+	}
+	close(batches)
+
+	// Several at once, so that a tenant whose row is locked does not hold up the others, but
+	// no more than half of the pool, which queries need too.
+	workers := min(flushWorkers, max(1, int(s.pool.Config().MaxConns)/2), len(pending))
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var errs []error
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for b := range batches {
+				select {
+				case <-stop:
+					s.usage.putBack(b.tenant, b.deltas)
+					continue
+				default:
+				}
+				err := s.storeUsage(ctx, b.tenant, b.deltas)
+				if err != nil {
+					s.usage.putBack(b.tenant, b.deltas)
+				}
+				mu.Lock()
+				if err != nil {
+					errs = append(errs, fmt.Errorf("multidb: flush usage: %w", err))
+				} else {
+					stored++
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	return stored, errors.Join(errs...)
+}
+
+// storeUsage writes one tenant's deltas in one transaction, through the query role and RLS
+// like any other write, so flushing needs no admin connection.
+func (s *Store) storeUsage(ctx context.Context, tenant string, deltas []usageDelta) error {
+	body, err := json.Marshal(deltas)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, batchTimeout)
+	defer cancel()
+	return s.Tenant(tenant).transact(ctx, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, fmt.Sprintf(`SELECT %s($1)`, s.fn("_flush_usage")), string(body))
+		return err
+	})
 }
 
 // flushDatabase stores what is pending for one database before Usage reads it back.
@@ -155,5 +228,6 @@ func (s *Store) flushDatabase(ctx context.Context, databaseID string) error {
 	if err != nil {
 		return nil // not an id anything can be pending for; the query reports it
 	}
-	return s.flushUsage(ctx, id.String())
+	_, err = s.flushUsage(ctx, id.String(), nil)
+	return err
 }

@@ -45,8 +45,8 @@ func (t *Tenant) transact(ctx context.Context, fn func(pgx.Tx) error) error {
 	if strings.TrimSpace(t.id) == "" {
 		return errNoTenant
 	}
-	// READ COMMITTED whatever the server's default: quotas are checked under a lock, and a
-	// snapshot older than the lock would miss what the previous holder wrote.
+	// READ COMMITTED whatever the server's default: writers take turns on rows such as a
+	// database's totals, and with an older snapshot the second one would fail instead.
 	tx, err := t.s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return err
@@ -62,8 +62,11 @@ func (t *Tenant) transact(ctx context.Context, fn func(pgx.Tx) error) error {
 	                                 set_config('statement_timeout', $2, true),
 	                                 set_config('multidb.max_limit', $3, true),
 	                                 set_config('multidb.max_groups', $4, true),
-	                                 set_config('multidb.defer_usage', $5, true)`,
-		t.id, fmt.Sprintf("%dms", t.s.timeout.Milliseconds()), fmt.Sprint(t.s.maxLimit), fmt.Sprint(t.s.maxGroups), deferUsage); err != nil {
+	                                 set_config('multidb.defer_usage', $5, true),
+	                                 set_config('multidb.max_response_bytes', $6, true),
+	                                 set_config('multidb.max_expand_ids', $7, true)`,
+		t.id, fmt.Sprintf("%dms", t.s.timeout.Milliseconds()), fmt.Sprint(t.s.maxLimit), fmt.Sprint(t.s.maxGroups), deferUsage,
+		fmt.Sprint(t.s.maxResponseBytes), fmt.Sprint(t.s.maxExpandIDs)); err != nil {
 		return err
 	}
 	if err := fn(tx); err != nil {
@@ -106,12 +109,21 @@ type Database struct {
 }
 
 func (t *Tenant) CreateDatabase(ctx context.Context, name string) (Database, error) {
+	return t.CreateDatabaseWithSettings(ctx, name, json.RawMessage(`{}`))
+}
+
+// CreateDatabaseWithSettings creates a database that has its quotas from the first moment on.
+// The settings are those of UpdateDatabaseSettings.
+func (t *Tenant) CreateDatabaseWithSettings(ctx context.Context, name string, settings json.RawMessage) (Database, error) {
 	var d Database
+	if err := checkSettings(settings); err != nil {
+		return d, err
+	}
 	err := t.run(ctx, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, fmt.Sprintf(`
-			INSERT INTO %s (tenant_id, name) VALUES ($1, $2)
+			INSERT INTO %s (tenant_id, name, settings) VALUES ($1, $2, $3)
 			RETURNING id, name, settings, created_at`, t.s.fn("databases")),
-			t.id, name).Scan(&d.ID, &d.Name, &d.Settings, &d.CreatedAt)
+			t.id, name, string(settings)).Scan(&d.ID, &d.Name, &d.Settings, &d.CreatedAt)
 	})
 	return d, err
 }
@@ -141,15 +153,16 @@ func (t *Tenant) ListDatabases(ctx context.Context) ([]Database, error) {
 // direct table writes pass too.
 func checkSettings(settings json.RawMessage) error {
 	if !json.Valid(settings) || !bytes.HasPrefix(bytes.TrimSpace(settings), []byte("{")) {
-		return &Error{Kind: ErrBadSpec, Message: "settings must be a JSON object"}
+		return badSpec("settings must be a JSON object")
 	}
 	return nil
 }
 
-// UpdateDatabaseSettings replaces a database's settings, a JSON object. Two keys are quotas,
-// positive integers enforced on every insert and update (ErrQuota): "max_records" and
-// "max_bytes". Other keys are stored for the caller. Leaving a quota out removes it, so do
-// not expose this method to tenants whose quotas you set with Store.SetDatabaseSettings.
+// UpdateDatabaseSettings replaces a database's settings, a JSON object. Three keys are limits,
+// positive integers enforced on every insert and update: "max_records" and "max_bytes" for the
+// database (ErrQuota) and "max_record_bytes" for each record (ErrLimitExceeded). Other keys
+// are stored for the caller. Leaving a limit out removes it, so do not expose this method to
+// tenants whose limits you set with Store.SetDatabaseSettings.
 func (t *Tenant) UpdateDatabaseSettings(ctx context.Context, databaseID uuid.UUID, settings json.RawMessage) error {
 	if err := checkSettings(settings); err != nil {
 		return err
@@ -157,7 +170,7 @@ func (t *Tenant) UpdateDatabaseSettings(ctx context.Context, databaseID uuid.UUI
 	return t.run(ctx, func(tx pgx.Tx) error {
 		ct, err := tx.Exec(ctx, fmt.Sprintf(`UPDATE %s SET settings = $2 WHERE id = $1`, t.s.fn("databases")), databaseID, string(settings))
 		if err == nil && ct.RowsAffected() == 0 {
-			return &Error{Kind: ErrNotFound, Message: "database not found"}
+			return notFound("database")
 		}
 		return err
 	})
@@ -166,11 +179,11 @@ func (t *Tenant) UpdateDatabaseSettings(ctx context.Context, databaseID uuid.UUI
 // DatabaseStats is what a database holds right now, in the units of its quotas.
 type DatabaseStats struct {
 	Records int64 `json:"records"`
-	Bytes   int64 `json:"bytes"` // stored size of the documents, as in Usage.Bytes
+	Bytes   int64 `json:"bytes"` // length of the documents as JSON, as in Usage.Bytes
 }
 
-// DatabaseStats counts a database's records and bytes. It reads every record's size, so
-// use it for a quota display rather than on every request.
+// DatabaseStats returns a database's records and bytes. They are kept as running totals, so
+// this reads one row however large the database is.
 func (t *Tenant) DatabaseStats(ctx context.Context, databaseID uuid.UUID) (DatabaseStats, error) {
 	var body []byte
 	var st DatabaseStats
@@ -195,9 +208,15 @@ func (t *Tenant) deleteParent(ctx context.Context, kind string, id uuid.UUID) er
 		if indexes, err = t.indexesUnder(ctx, tx, kind+"_id", id); err != nil {
 			return err
 		}
+		// Queue up behind the writers there are; without this, new ones would keep passing.
+		column := map[string]string{"collection": "id", "database": "database_id"}[kind]
+		if _, err := tx.Exec(ctx, fmt.Sprintf(`SELECT %s(id, true) FROM %s WHERE %s = $1 ORDER BY id`,
+			t.s.fn("_lock_collection"), t.s.fn("collections"), column), id); err != nil {
+			return err
+		}
 		ct, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE id = $1`, t.s.fn(kind+"s")), id)
 		if err == nil && ct.RowsAffected() == 0 {
-			return &Error{Kind: ErrNotFound, Message: kind + " not found"}
+			return notFound(kind)
 		}
 		return err
 	})
@@ -262,7 +281,7 @@ func (t *Tenant) RenameCollection(ctx context.Context, id uuid.UUID, name string
 			return err
 		}
 		if ct.RowsAffected() == 0 {
-			return &Error{Kind: ErrNotFound, Message: "collection not found"}
+			return notFound("collection")
 		}
 		return nil
 	})
@@ -320,29 +339,33 @@ func (t *Tenant) AddField(ctx context.Context, collectionID uuid.UUID, f FieldSp
 	return out, err
 }
 
-// UpdateField renames, retypes or repositions a field. Retyping does not rewrite
-// existing records; values that no longer fit will fail validation on next write. A rename
-// or retype drops the field's index; create it again if it is still wanted.
+// UpdateField renames, retypes or repositions a field. Nil Options keep the ones it has.
+//
+// A rename moves the values along. A retype does not rewrite existing records: values that no
+// longer fit stay as they are, make a comparison with them fail with ErrTypeMismatch, and fail
+// validation when they are written again.
+//
+// The field's index is rebuilt under the new name or type before UpdateField returns, so give
+// ctx the time CreateIndex needs. After a retype to a type that cannot be indexed, or that the
+// stored values do not fit, the field has no index. If the rebuild fails for another reason
+// the error says so, and the field itself has been updated. If ctx ends before the change, the
+// field is as it was but may have lost its index.
 func (t *Tenant) UpdateField(ctx context.Context, id uuid.UUID, f FieldSpec) error {
-	if f.Options == nil {
-		f.Options = json.RawMessage(`{}`)
+	var options *string
+	if f.Options != nil {
+		s := string(f.Options)
+		options = &s
 	}
-	return t.withoutIndex(ctx, func(tx pgx.Tx) error {
-		if err := t.lockQuotaOf(ctx, tx, id); err != nil {
-			return err
-		}
-		old := indexedField{id: id, tenant: t.id}
-		err := tx.QueryRow(ctx, fmt.Sprintf(`SELECT name, type, collection_id FROM %s WHERE id = $1`, t.s.fn("fields")), id).
-			Scan(&old.name, &old.typ, &old.collection)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return &Error{Kind: ErrNotFound, Message: "field not found"}
-		}
+	var collection uuid.UUID
+	dropped, err := t.withoutIndex(ctx, func(tx pgx.Tx) error {
+		old, err := t.lockField(ctx, tx, id)
 		if err != nil {
 			return err
 		}
+		collection = old.collection
 		if _, err := tx.Exec(ctx, fmt.Sprintf(`
-			UPDATE %s SET name = $2, type = $3, options = $4, position = $5 WHERE id = $1`, t.s.fn("fields")),
-			id, f.Name, string(f.Type), string(f.Options), f.Position); err != nil {
+			UPDATE %s SET name = $2, type = $3, options = coalesce($4::jsonb, options), position = $5 WHERE id = $1`, t.s.fn("fields")),
+			id, f.Name, string(f.Type), options, f.Position); err != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.ConstraintName == "field_indexes" { // _guard_indexed_field
 				return old
@@ -358,44 +381,51 @@ func (t *Tenant) UpdateField(ctx context.Context, id uuid.UUID, f FieldSpec) err
 		}
 		return err
 	})
+	if dropped == nil {
+		return err
+	}
+	if err != nil {
+		// The index had to go before the change was refused. Put it back, if that still works.
+		_, _ = t.s.createIndex(ctx, *dropped)
+		return err
+	}
+	_, err = t.s.createIndex(ctx, indexedField{id: id, tenant: t.id, collection: collection, name: f.Name, typ: f.Type})
+	if err == nil || errors.Is(err, ErrTypeMismatch) || errors.Is(err, ErrNotFound) { // not found: changed again since
+		return nil
+	}
+	return fmt.Errorf("multidb: the field was updated, but its index could not be rebuilt: %w", err)
 }
 
-// lockQuotaOf takes the database lock that writers to a limited database take. Changes that
-// rewrite records need it before the first record, or they deadlock with those writers.
-func (t *Tenant) lockQuotaOf(ctx context.Context, tx pgx.Tx, fieldID uuid.UUID) error {
-	_, err := tx.Exec(ctx, fmt.Sprintf(`
-		SELECT %s(c.database_id) FROM %s f JOIN %s c ON c.id = f.collection_id WHERE f.id = $1`,
-		t.s.fn("_lock_quota"), t.s.fn("fields"), t.s.fn("collections")), fieldID)
-	return err
+// lockField reads a field for a change. It locks the collection first, exclusively: whoever
+// writes records holds it from before they read the fields, so no write that was checked
+// against the old fields can land after the change.
+func (t *Tenant) lockField(ctx context.Context, tx pgx.Tx, id uuid.UUID) (indexedField, error) {
+	f := indexedField{id: id, tenant: t.id}
+	if _, err := tx.Exec(ctx, fmt.Sprintf(`SELECT %s(collection_id, true) FROM %s WHERE id = $1`,
+		t.s.fn("_lock_collection"), t.s.fn("fields")), id); err != nil {
+		return f, err
+	}
+	// FOR UPDATE keeps CreateIndex from registering an index while the change is under way.
+	err := tx.QueryRow(ctx, fmt.Sprintf(`SELECT name, type, collection_id FROM %s WHERE id = $1 FOR UPDATE`, t.s.fn("fields")), id).
+		Scan(&f.name, &f.typ, &f.collection)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return f, notFound("field")
+	}
+	return f, err
 }
 
-// DeleteField removes the field and strips its key from every record in the collection.
+// DeleteField removes the field, its index and its key from every record in the collection.
 func (t *Tenant) DeleteField(ctx context.Context, id uuid.UUID) error {
-	return t.withoutIndex(ctx, func(tx pgx.Tx) error {
-		if err := t.lockQuotaOf(ctx, tx, id); err != nil {
-			return err
-		}
-		f := indexedField{id: id, tenant: t.id}
-		// FOR UPDATE keeps CreateIndex from registering an index between the check and the
-		// delete. The index has to go first: a leftover one would refuse the values of a
-		// later field with the same name and another type.
-		err := tx.QueryRow(ctx, fmt.Sprintf(`SELECT name, type, collection_id FROM %s WHERE id = $1 FOR UPDATE`, t.s.fn("fields")), id).
-			Scan(&f.name, &f.typ, &f.collection)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return &Error{Kind: ErrNotFound, Message: "field not found"}
-		}
+	_, err := t.withoutIndex(ctx, func(tx pgx.Tx) error {
+		f, err := t.lockField(ctx, tx, id)
 		if err != nil {
 			return err
 		}
-		var indexed bool
-		if err := tx.QueryRow(ctx, fmt.Sprintf(`SELECT EXISTS (SELECT 1 FROM %s WHERE field_id = $1)`, t.s.fn("field_indexes")), id).
-			Scan(&indexed); err != nil {
-			return err
-		}
-		if indexed {
-			return f
-		}
 		if _, err := tx.Exec(ctx, fmt.Sprintf(`DELETE FROM %s WHERE id = $1`, t.s.fn("fields")), id); err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.ConstraintName == "field_indexes" { // _guard_deleted_field
+				return f
+			}
 			return err
 		}
 		_, err = tx.Exec(ctx, fmt.Sprintf(`
@@ -403,6 +433,7 @@ func (t *Tenant) DeleteField(ctx context.Context, id uuid.UUID) error {
 			f.collection, f.name)
 		return err
 	})
+	return err
 }
 
 func (t *Tenant) ListFields(ctx context.Context, collectionID uuid.UUID) ([]Field, error) {
@@ -435,7 +466,7 @@ func (t *Tenant) ListFields(ctx context.Context, collectionID uuid.UUID) ([]Fiel
 func (t *Tenant) Insert(ctx context.Context, collectionID uuid.UUID, docs []json.RawMessage) ([]uuid.UUID, error) {
 	body, err := json.Marshal(docs)
 	if err != nil {
-		return nil, err
+		return nil, badSpec("documents must be valid JSON")
 	}
 	var ids []uuid.UUID
 	err = t.call(ctx, `insert_records($1, $2)`, &ids, collectionID, string(body))
@@ -444,6 +475,9 @@ func (t *Tenant) Insert(ctx context.Context, collectionID uuid.UUID, docs []json
 
 // Update merges patch into the record; a null value removes that key.
 func (t *Tenant) Update(ctx context.Context, collectionID, id uuid.UUID, patch json.RawMessage) error {
+	if !json.Valid(patch) {
+		return badSpec("the patch must be valid JSON")
+	}
 	var void string
 	return t.call(ctx, `update_record($1, $2, $3)::text`, &void, collectionID, id, string(patch))
 }
@@ -470,7 +504,7 @@ func (t *Tenant) Get(ctx context.Context, collectionID, id uuid.UUID) (json.RawM
 			  FROM %s WHERE collection_id = $1 AND id = $2`, t.s.fn("records")),
 			collectionID, id).Scan(&doc)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return &Error{Kind: ErrNotFound, Message: "record not found"}
+			return notFound("record")
 		}
 		return err
 	})
@@ -492,6 +526,9 @@ func (t *Tenant) Query(ctx context.Context, spec QuerySpec) (QueryResult, error)
 // QueryRaw runs an already-encoded spec, as received from the CLI, after the
 // SQL function has validated it. Use this from the Lambda to avoid a decode/encode round trip.
 func (t *Tenant) QueryRaw(ctx context.Context, spec json.RawMessage) (QueryResult, error) {
+	if !json.Valid(spec) {
+		return QueryResult{}, badSpec("the spec must be valid JSON")
+	}
 	var raw json.RawMessage
 	if err := t.call(ctx, `query($1)`, &raw, string(spec)); err != nil {
 		return QueryResult{}, err

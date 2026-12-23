@@ -73,37 +73,54 @@ func (s *Store) indexExpr(f indexedField) (expr string, ok bool) {
 // The index is built with CREATE INDEX CONCURRENTLY on the admin connection, from the
 // declared field and not from caller-supplied SQL. It does not block reads or writes, but
 // it waits for transactions that are already open and can take a while on a large table:
-// give ctx a generous deadline. If ctx ends first the index is left not ready; calling
-// CreateIndex again finishes the job.
+// give ctx a generous deadline. If ctx ends first, what was built is removed in the
+// background; if that fails too, CreateIndex or PruneIndexes deals with it.
 func (t *Tenant) CreateIndex(ctx context.Context, collectionID uuid.UUID, fieldName string) (Index, error) {
 	f, _, err := t.lookupIndex(ctx, collectionID, fieldName)
 	if err != nil {
 		return Index{}, err
 	}
-	expr, ok := t.s.indexExpr(f)
+	return t.s.createIndex(ctx, f)
+}
+
+// createIndex expects a field that was read through its tenant's own connection.
+func (s *Store) createIndex(ctx context.Context, f indexedField) (Index, error) {
+	expr, ok := s.indexExpr(f)
 	if !ok {
-		return Index{}, &Error{Kind: ErrTypeMismatch, Message: fmt.Sprintf("cannot index %s field %s", f.typ, f.name)}
+		return Index{}, &Error{Kind: ErrTypeMismatch, Code: "MD003", Field: f.name,
+			Message: fmt.Sprintf("cannot index %s field %s", f.typ, f.name)}
 	}
 	var created time.Time
-	err = t.s.lockIndex(ctx, f.indexName(), func(conn *pgx.Conn) error {
-		if err := t.s.registerIndex(ctx, conn, f); err != nil {
+	err := s.indexWork(ctx, func(ctx context.Context) error {
+		return s.lockIndex(ctx, f.indexName(), true, func(conn *pgx.Conn) error {
+			var admin bool
+			if err := conn.QueryRow(ctx, `SELECT has_table_privilege($1, 'INSERT')`, s.fn("field_indexes")).Scan(&admin); err != nil {
+				return err
+			}
+			if !admin {
+				return ErrForbidden
+			}
+			if err := s.registerIndex(ctx, conn, f); err != nil {
+				return err
+			}
+			err := s.buildIndex(ctx, conn, f, expr)
+			if err == nil {
+				err = conn.QueryRow(ctx, fmt.Sprintf(`UPDATE %s SET ready = true WHERE field_id = $1 RETURNING created_at`,
+					s.fn("field_indexes")), f.id).Scan(&created)
+				if errors.Is(err, pgx.ErrNoRows) {
+					err = &Error{Kind: ErrNotFound, Code: "MD006", Resource: "field", Field: f.name,
+						Message: "field " + f.name + " was deleted while its index was being built"}
+				}
+			}
+			if err != nil {
+				s.abandonIndex(ctx, conn, f.indexName())
+			}
 			return err
-		}
-		if err := t.s.buildIndex(ctx, conn, f, expr); err != nil {
-			t.s.abandonIndex(ctx, conn, f)
-			return err
-		}
-		err := conn.QueryRow(ctx, fmt.Sprintf(`UPDATE %s SET ready = true WHERE field_id = $1 RETURNING created_at`,
-			t.s.fn("field_indexes")), f.id).Scan(&created)
-		if errors.Is(err, pgx.ErrNoRows) { // the field was deleted meanwhile
-			t.s.abandonIndex(ctx, conn, f)
-			return &Error{Kind: ErrNotFound, Message: "field was deleted while its index was being built"}
-		}
-		return err
+		})
 	})
 	if err != nil {
 		if err = wrap(err); errors.Is(err, ErrForbidden) {
-			err = &Error{Kind: ErrForbidden, Message: "building an index needs the schema owner; see WithAdminDSN"}
+			err = &Error{Kind: ErrForbidden, Code: "42501", Message: "building an index needs the schema owner; see WithAdminDSN"}
 		}
 		return Index{}, err
 	}
@@ -117,7 +134,7 @@ func (t *Tenant) DropIndex(ctx context.Context, collectionID uuid.UUID, fieldNam
 		return err
 	}
 	if !indexed {
-		return &Error{Kind: ErrNotFound, Message: "field " + f.name + " is not indexed"}
+		return &Error{Kind: ErrNotFound, Code: "MD006", Resource: "index", Field: f.name, Message: "field " + f.name + " is not indexed"}
 	}
 	return t.s.dropIndex(ctx, f)
 }
@@ -145,7 +162,7 @@ func (t *Tenant) collectionVisible(ctx context.Context, tx pgx.Tx, id uuid.UUID)
 	var ok bool
 	err := tx.QueryRow(ctx, fmt.Sprintf(`SELECT EXISTS (SELECT 1 FROM %s WHERE id = $1)`, t.s.fn("collections")), id).Scan(&ok)
 	if err == nil && !ok {
-		return &Error{Kind: ErrNotFound, Message: "collection not found"}
+		return notFound("collection")
 	}
 	return err
 }
@@ -163,17 +180,42 @@ func (t *Tenant) lookupIndex(ctx context.Context, collectionID uuid.UUID, name s
 			  FROM %s f WHERE f.collection_id = $1 AND f.name = $2`, t.s.fn("field_indexes"), t.s.fn("fields")),
 			collectionID, name).Scan(&f.id, &f.typ, &indexed)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return &Error{Kind: ErrUnknownField, Message: "unknown field " + name}
+			return &Error{Kind: ErrUnknownField, Code: "MD001", Field: name, Message: "unknown field " + name}
 		}
 		return err
 	})
 	return f, indexed, err
 }
 
+// indexWork runs fn, which works on indexes over the admin connection, so that Close can
+// interrupt it: such work waits for other transactions, however long they take.
+func (s *Store) indexWork(ctx context.Context, fn func(context.Context) error) error {
+	s.open.RLock()
+	if s.closed {
+		s.open.RUnlock()
+		return errClosed
+	}
+	s.work.Add(1)
+	s.open.RUnlock()
+	defer s.work.Done()
+
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	defer context.AfterFunc(s.closing, func() { cancel(errClosed) })()
+	err := fn(ctx)
+	if err != nil && errors.Is(context.Cause(ctx), errClosed) {
+		return errClosed
+	}
+	return err
+}
+
+var errIndexBusy = errors.New("multidb: index is being worked on")
+
 // lockIndex runs fn on an admin connection while holding a session lock on one index name.
+// If someone else holds it, lockIndex waits or returns errIndexBusy.
 // It polls instead of blocking in Postgres: CREATE INDEX CONCURRENTLY waits for every open
 // snapshot, and a blocked pg_advisory_lock call holds one, so the two would deadlock.
-func (s *Store) lockIndex(ctx context.Context, name string, fn func(*pgx.Conn) error) error {
+func (s *Store) lockIndex(ctx context.Context, name string, wait bool, fn func(*pgx.Conn) error) error {
 	key := lockKey(s.schema + "." + name)
 	for {
 		conn, err := s.admin.Acquire(ctx)
@@ -207,6 +249,9 @@ func (s *Store) lockIndex(ctx context.Context, name string, fn func(*pgx.Conn) e
 		if err != nil {
 			return err
 		}
+		if !wait {
+			return errIndexBusy
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -220,30 +265,43 @@ func (s *Store) lockIndex(ctx context.Context, name string, fn func(*pgx.Conn) e
 // _guard_indexed_field keeps the field as it is.
 func (s *Store) registerIndex(ctx context.Context, conn *pgx.Conn, f indexedField) error {
 	return pgx.BeginTxFunc(ctx, conn, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, lockKey(s.schema+" indexes of "+f.tenant)); err != nil {
+		// The field before the lock that all tenants share: someone may be changing it, and
+		// only this caller should wait for that.
+		ct, err := tx.Exec(ctx, fmt.Sprintf(`
+			SELECT 1 FROM %s WHERE id = $1 AND tenant_id = $2 AND name = $3 AND type = $4 FOR SHARE`,
+			s.fn("fields")), f.id, f.tenant, f.name, string(f.typ))
+		if err != nil {
+			return err
+		}
+		if ct.RowsAffected() == 0 {
+			return &Error{Kind: ErrNotFound, Code: "MD006", Resource: "field", Field: f.name,
+				Message: "field " + f.name + " changed while its index was requested"}
+		}
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, lockKey(s.schema+" indexes")); err != nil {
 			return err
 		}
 		var exists bool
-		var others int
+		var own, all int
 		if err := tx.QueryRow(ctx, fmt.Sprintf(`
-			SELECT coalesce(bool_or(field_id = $1), false), count(*) FILTER (WHERE field_id <> $1)
-			  FROM %s WHERE tenant_id = $2`, s.fn("field_indexes")), f.id, f.tenant).Scan(&exists, &others); err != nil {
+			SELECT coalesce(bool_or(field_id = $1), false), count(*) FILTER (WHERE tenant_id = $2), count(*) FROM %s`,
+			s.fn("field_indexes")), f.id, f.tenant).Scan(&exists, &own, &all); err != nil {
 			return err
 		}
 		if exists {
 			return nil
 		}
-		if others >= s.maxIndexes {
-			return &Error{Kind: ErrLimitExceeded, Message: fmt.Sprintf("at most %d indexes per tenant", s.maxIndexes)}
+		for _, limit := range []struct {
+			used, max int
+			per       string
+		}{{own, s.maxIndexes, "tenant"}, {all, s.maxTotalIndexes, "installation"}} {
+			if limit.used >= limit.max {
+				return &Error{Kind: ErrLimitExceeded, Code: "MD004", Resource: "indexes", Max: int64(limit.max), Used: int64(limit.used),
+					Message: fmt.Sprintf("at most %d indexes per %s", limit.max, limit.per)}
+			}
 		}
-		ct, err := tx.Exec(ctx, fmt.Sprintf(`
-			INSERT INTO %s (field_id, collection_id, tenant_id, field_name, field_type)
-			SELECT id, collection_id, tenant_id, name, type FROM %s
-			 WHERE id = $1 AND tenant_id = $2 AND name = $3 AND type = $4 FOR SHARE`,
-			s.fn("field_indexes"), s.fn("fields")), f.id, f.tenant, f.name, string(f.typ))
-		if err == nil && ct.RowsAffected() == 0 {
-			return &Error{Kind: ErrNotFound, Message: "field " + f.name + " changed while its index was requested"}
-		}
+		_, err = tx.Exec(ctx, fmt.Sprintf(`
+			INSERT INTO %s (field_id, collection_id, tenant_id, field_name, field_type) VALUES ($1, $2, $3, $4, $5)`,
+			s.fn("field_indexes")), f.id, f.collection, f.tenant, f.name, string(f.typ))
 		return err
 	})
 }
@@ -261,7 +319,7 @@ func (s *Store) buildIndex(ctx context.Context, conn *pgx.Conn, f indexedField, 
 			return err
 		}
 	}
-	misfit := &Error{Kind: ErrTypeMismatch, Message: fmt.Sprintf("records hold values of %s that are not a fixed %s", f.name, f.typ)}
+	misfit := &Error{Kind: ErrTypeMismatch, Code: "MD003", Field: f.name, Message: fmt.Sprintf("records hold values of %s that are not a fixed %s", f.name, f.typ)}
 	if f.typ == TypeDate || f.typ == TypeDatetime {
 		var relative bool
 		if err := conn.QueryRow(ctx, fmt.Sprintf(`
@@ -284,12 +342,50 @@ func (s *Store) buildIndex(ctx context.Context, conn *pgx.Conn, f indexedField, 
 	return err
 }
 
-// abandonIndex undoes a failed build as far as the connection still allows. What it cannot
-// remove is not ready, so queries ignore it and CreateIndex or DropIndex can deal with it.
-func (s *Store) abandonIndex(ctx context.Context, conn *pgx.Conn, f indexedField) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), flushTimeout)
-	defer cancel()
-	_ = s.removeIndex(ctx, conn, f)
+// abandonIndex removes what a failed build or an unfinished drop left. If the connection went
+// down with ctx that happens in the background on another one. Until then the index is not
+// ready, so queries ignore it.
+func (s *Store) abandonIndex(ctx context.Context, conn *pgx.Conn, name string) {
+	if ctx.Err() == nil && !conn.IsClosed() {
+		ctx, cancel := context.WithTimeout(ctx, cleanupTimeout)
+		defer cancel()
+		_, _ = s.removeUnready(ctx, conn, name)
+		return
+	}
+	s.work.Add(1) // within indexWork, so Close cannot have finished waiting
+	go func() {
+		defer s.work.Done()
+		ctx, cancel := context.WithTimeout(s.cleaning, cleanupTimeout)
+		defer cancel()
+		_ = s.lockIndex(ctx, name, true, func(conn *pgx.Conn) error {
+			_, err := s.removeUnready(ctx, conn, name)
+			return err
+		})
+	}()
+}
+
+const (
+	cleanupTimeout      = 10 * time.Second // for one abandoned index
+	closeCleanupTimeout = 2 * time.Second  // for all of them, once Close waits
+)
+
+// removeUnready drops an index unless a field has it and it is ready. The caller holds the
+// index lock, so nobody is still building it.
+func (s *Store) removeUnready(ctx context.Context, conn *pgx.Conn, name string) (removed bool, err error) {
+	registered, err := s.registry(ctx, conn)
+	if err != nil {
+		return false, err
+	}
+	f, ok := registered[name]
+	switch {
+	case ok && f.ready:
+		return false, nil
+	case ok:
+		err = s.removeIndex(ctx, conn, f.indexedField)
+	default:
+		_, err = conn.Exec(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+s.fn(name))
+	}
+	return err == nil, err
 }
 
 func (s *Store) removeIndex(ctx context.Context, conn *pgx.Conn, f indexedField) error {
@@ -306,25 +402,34 @@ func (s *Store) removeIndex(ctx context.Context, conn *pgx.Conn, f indexedField)
 }
 
 func (s *Store) dropIndex(ctx context.Context, f indexedField) error {
-	return wrap(s.lockIndex(ctx, f.indexName(), func(conn *pgx.Conn) error { return s.removeIndex(ctx, conn, f) }))
+	return wrap(s.indexWork(ctx, func(ctx context.Context) error {
+		return s.lockIndex(ctx, f.indexName(), true, func(conn *pgx.Conn) error {
+			err := s.removeIndex(ctx, conn, f)
+			if err != nil {
+				s.abandonIndex(ctx, conn, f.indexName())
+			}
+			return err
+		})
+	}))
 }
 
 // withoutIndex runs fn, a change to a field. When fn reports that the field is indexed, the
 // index is dropped first and fn runs again: DROP INDEX CONCURRENTLY cannot be part of fn's
-// transaction, and would wait for it forever.
-func (t *Tenant) withoutIndex(ctx context.Context, fn func(pgx.Tx) error) error {
+// transaction, and would wait for it forever. dropped is that index, also when fn then failed.
+func (t *Tenant) withoutIndex(ctx context.Context, fn func(pgx.Tx) error) (dropped *indexedField, err error) {
 	for attempt := 0; ; attempt++ {
 		err := t.run(ctx, fn)
 		var f indexedField
 		if !errors.As(err, &f) {
-			return err
+			return dropped, err
 		}
 		if attempt == 3 {
-			return &Error{Kind: ErrConflict, Message: f.Error() + " again as fast as its index is dropped"}
+			return dropped, &Error{Kind: ErrConflict, Code: "MD007", Field: f.name, Message: f.Error() + " again as fast as its index is dropped"}
 		}
 		if err := t.s.dropIndex(ctx, f); err != nil {
-			return err
+			return dropped, err
 		}
+		dropped = &f
 	}
 }
 
@@ -344,59 +449,86 @@ func (t *Tenant) indexesUnder(ctx context.Context, tx pgx.Tx, column string, id 
 	})
 }
 
-// PruneIndexes drops indexes whose field no longer exists and reports how many. The Go API
-// cleans up after itself; this is for what it cannot see: fields, collections or databases
-// deleted straight from the tables (PostgREST), or a process that died in between. Run it
-// from the same job as Snapshot.
+// PruneIndexes drops indexes whose field no longer exists or whose build was never finished,
+// and reports how many. The Go API cleans up after itself; this is for what it cannot see:
+// collections or databases deleted straight from the tables (PostgREST), or a process that
+// died in between. Indexes being built or dropped right now are left alone. Run it from the
+// same job as Snapshot.
 func (s *Store) PruneIndexes(ctx context.Context) (int, error) {
-	// Indexes first, registry second: an index is only built after it is registered, so one
-	// that is missing from the later list has really lost its field.
+	pruned := 0
+	err := s.indexWork(ctx, func(ctx context.Context) error {
+		names, err := s.unreadyIndexes(ctx)
+		if err != nil {
+			return err
+		}
+		for _, name := range names {
+			err := s.lockIndex(ctx, name, false, func(conn *pgx.Conn) error {
+				removed, err := s.removeUnready(ctx, conn, name)
+				if removed {
+					pruned++
+				}
+				return err
+			})
+			if err != nil && !errors.Is(err, errIndexBusy) {
+				return err
+			}
+		}
+		return nil
+	})
+	return pruned, wrap(err)
+}
+
+// unreadyIndexes names what PruneIndexes should look at under the lock.
+func (s *Store) unreadyIndexes(ctx context.Context) ([]string, error) {
 	rows, err := s.admin.Query(ctx, `
 		SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
 		 WHERE i.indrelid = to_regclass($1) ORDER BY 1`, s.fn("records"))
 	if err != nil {
-		return 0, wrap(err)
+		return nil, err
 	}
-	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	physical, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	if err != nil {
-		return 0, wrap(err)
+		return nil, err
 	}
-	pruned := 0
-	for _, name := range names {
-		if !indexNamePattern.MatchString(name) {
-			continue
-		}
-		err := s.lockIndex(ctx, name, func(conn *pgx.Conn) error {
-			if live, err := s.registered(ctx, conn, name); err != nil || live {
-				return err
-			}
-			_, err := conn.Exec(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+s.fn(name))
-			if err == nil {
-				pruned++
-			}
-			return err
-		})
-		if err != nil {
-			return pruned, wrap(err)
+	registered, err := s.registry(ctx, s.admin)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, name := range physical {
+		if _, ok := registered[name]; !ok && indexNamePattern.MatchString(name) {
+			names = append(names, name)
 		}
 	}
-	return pruned, nil
+	for name, f := range registered {
+		if !f.ready {
+			names = append(names, name)
+		}
+	}
+	return names, nil
 }
 
-func (s *Store) registered(ctx context.Context, conn *pgx.Conn, name string) (bool, error) {
-	rows, err := conn.Query(ctx, fmt.Sprintf(`SELECT collection_id, field_name, field_type FROM %s`, s.fn("field_indexes")))
+type registeredIndex struct {
+	indexedField
+	ready bool
+}
+
+// registry returns the registered indexes by the name of the physical index.
+func (s *Store) registry(ctx context.Context, q interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}) (map[string]registeredIndex, error) {
+	rows, err := q.Query(ctx, fmt.Sprintf(`SELECT field_id, tenant_id, collection_id, field_name, field_type, ready FROM %s`, s.fn("field_indexes")))
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	defer rows.Close()
+	out := map[string]registeredIndex{}
 	for rows.Next() {
-		var f indexedField
-		if err := rows.Scan(&f.collection, &f.name, &f.typ); err != nil {
-			return false, err
+		var f registeredIndex
+		if err := rows.Scan(&f.id, &f.tenant, &f.collection, &f.name, &f.typ, &f.ready); err != nil {
+			return nil, err
 		}
-		if f.indexName() == name {
-			return true, nil
-		}
+		out[f.indexName()] = f
 	}
-	return false, rows.Err()
+	return out, rows.Err()
 }

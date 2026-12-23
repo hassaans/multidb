@@ -441,7 +441,7 @@ func TestQuotaCountsUncompressedBytes(t *testing.T) {
 		t.Errorf("update: %+v", e)
 	}
 	_, err = tn.Insert(ctx, sd.Orders, []json.RawMessage{big})
-	detail(t, err, ErrQuota, "bytes")
+	_ = detail(t, err, ErrQuota, "bytes")
 }
 
 func TestMaxRecordBytes(t *testing.T) {
@@ -470,12 +470,12 @@ func TestMaxRecordBytes(t *testing.T) {
 		_, err := tx.Exec(ctx, fmt.Sprintf(`UPDATE %s SET data = jsonb_build_object('status', repeat('x', 1000)) WHERE id = $1`, s.fn("records")), ids[0])
 		return wrap(err)
 	})
-	detail(t, err, ErrLimitExceeded, "record_bytes")
+	_ = detail(t, err, ErrLimitExceeded, "record_bytes")
 	err = asTenant(t, "t1", func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, fmt.Sprintf(`INSERT INTO %s (collection_id, tenant_id, data) VALUES ($1, 't1', jsonb_build_object('status', repeat('x', 1000)))`, s.fn("records")), sd.Orders)
 		return wrap(err)
 	})
-	detail(t, err, ErrLimitExceeded, "record_bytes")
+	_ = detail(t, err, ErrLimitExceeded, "record_bytes")
 	// As with the quotas, a record above a lowered limit can still shrink.
 	setQuota(t, s, "t1", sd.Database, `{"max_record_bytes": 100}`)
 	if err := tn.Update(ctx, sd.Orders, ids[0], raw(`{"status":"`+pad(200)+`"}`)); err != nil {

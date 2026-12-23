@@ -341,3 +341,50 @@ func TestWritesDoNotOutliveFieldChanges(t *testing.T) {
 		t.Errorf("%d records with an undeclared key", n)
 	}
 }
+
+// Writers whose transactions overlap without a gap must not keep a change out for ever.
+func TestChangesGetPastSteadyWriters(t *testing.T) {
+	s := testStore(t, WithMaxConns(20), WithStatementTimeout(3*time.Second))
+	tn := s.Tenant("t1")
+	sd := seed(t, tn)
+	ctx := context.Background()
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	defer func() { close(stop); wg.Wait() }()
+	for w := range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			col, doc := sd.Orders, `{"status":"x"}`
+			if w%2 == 0 {
+				col, doc = sd.Customers, `{"name":"x"}`
+			}
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, err := tn.Insert(ctx, col, []json.RawMessage{raw(doc)}); err != nil && !errors.Is(err, ErrNotFound) {
+					t.Errorf("write: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	time.Sleep(200 * time.Millisecond)
+	amount := fieldByName(t, tn, sd.Orders, "amount").ID
+	for _, change := range []struct {
+		what string
+		do   func() error
+	}{
+		{"rename", func() error { return tn.UpdateField(ctx, amount, FieldSpec{Name: "total", Type: TypeNumber}) }},
+		{"delete field", func() error { return tn.DeleteField(ctx, amount) }},
+		{"delete collection", func() error { return tn.DeleteCollection(ctx, sd.Orders) }},
+		{"delete database", func() error { return tn.DeleteDatabase(ctx, sd.Database) }},
+	} {
+		if err := change.do(); err != nil {
+			t.Errorf("%s: %v", change.what, err)
+		}
+	}
+}
