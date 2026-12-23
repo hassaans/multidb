@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -238,6 +239,20 @@ func TestStaticTokensAuthenticator(t *testing.T) {
 	for _, bad := range []string{"abc", "=tenant", "abc=", "abc=tenant-1,abc=tenant-2"} {
 		if _, err := ParseStaticTokens(bad); err == nil {
 			t.Errorf("%q should be rejected", bad)
+		}
+	}
+}
+
+func TestErrorBody(t *testing.T) {
+	for err, want := range map[error]string{
+		&multidb.Error{Kind: multidb.ErrQuota, Message: "full", Code: "MD005", Resource: "records", Max: 5, Used: 0}: `{"error":"multidb: quota exceeded: full","code":"MD005","resource":"records","max":5,"used":0}`,
+		&multidb.Error{Kind: multidb.ErrUnknownField, Message: "x", Code: "MD001", Field: "x"}:                       `{"error":"multidb: unknown field: x","code":"MD001","field":"x"}`,
+		fmt.Errorf("boom"): `{"error":"internal error"}`,
+	} {
+		rec := httptest.NewRecorder()
+		fail(rec, err)
+		if got := strings.TrimSpace(rec.Body.String()); got != want {
+			t.Errorf("want %s\ngot  %s", want, got)
 		}
 	}
 }

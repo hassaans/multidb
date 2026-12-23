@@ -457,11 +457,27 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-// writeErr answers with {"error": "..."}; 5xx details are logged, not leaked.
+// writeErr answers with {"error": "..."} and what else is known of code, resource, max, used
+// and field; 5xx details are logged, not leaked.
 func writeErr(w http.ResponseWriter, code int, err error) {
 	if code >= 500 {
 		log.Printf("error: %v", err)
 		err = errors.New("internal error")
 	}
-	writeJSON(w, code, map[string]string{"error": err.Error()})
+	body := struct {
+		Error    string `json:"error"`
+		Code     string `json:"code,omitempty"`
+		Resource string `json:"resource,omitempty"`
+		Max      int64  `json:"max,omitempty"`
+		Used     *int64 `json:"used,omitempty"` // 0 is worth telling
+		Field    string `json:"field,omitempty"`
+	}{Error: err.Error()}
+	var e *multidb.Error
+	if errors.As(err, &e) {
+		body.Code, body.Resource, body.Max, body.Field = e.Code, e.Resource, e.Max, e.Field
+		if e.Max > 0 {
+			body.Used = &e.Used
+		}
+	}
+	writeJSON(w, code, body)
 }
